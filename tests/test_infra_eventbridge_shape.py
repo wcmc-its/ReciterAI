@@ -57,7 +57,7 @@ def test_eventbridge_has_region(eventbridge_config):
     assert eventbridge_config["region"]
 
 
-def test_eventbridge_defines_ten_rules(eventbridge_config):
+def test_eventbridge_defines_eleven_rules(eventbridge_config):
     names = [r["name"] for r in eventbridge_config["rules"]]
     assert names == [
         "reciterai-hot-weekly",
@@ -70,6 +70,7 @@ def test_eventbridge_defines_ten_rules(eventbridge_config):
         "reciterai-cores-daily",
         "reciterai-area-signals-daily",
         "reciterai-tools-weekly",
+        "reciterai-stage-backfill-weekly",
     ]
 
 

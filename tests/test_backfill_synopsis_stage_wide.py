@@ -273,8 +273,54 @@ def test_main_prints_the_summary_and_exits_nonzero_when_the_run_aborts(capsys):
          patch.object(mod, "scan_impact_pmids", return_value=set()), \
          patch.object(mod, "scan_invalid_pmids", return_value=[]), \
          patch.object(mod, "fetch_publications_for_enrichment", side_effect=lambda e, c: _fetch(c)), \
-         patch.object(mod, "generate_synopsis", return_value=syn):
+         patch.object(mod, "generate_synopsis", return_value=syn), \
+         patch.object(mod, "get_table") as get_table:
         rc = mod.main(["--apply"])
     out = capsys.readouterr().out
     assert rc == 1
     assert "ABORTED (" in out and "cost: $" in out and "written: 0" in out
+    row = get_table.return_value.put_item.call_args.kwargs["Item"]
+    assert row["PK"] == "STAGE#stage_backfill_wide#GLOBAL" and row["status"] == "failed"
+    assert "consecutive write errors" in row["error_message"]
+
+
+def _main(argv, *, client, table, fetch_in_scope=None):
+    syn = SynopsisResult(pmid="1", synopsis="S", model=SONNET_MODEL, input_tokens=1000,
+                         output_tokens=60, stage="T1", stage_confidence="high")
+    with patch.object(mod, "get_engine"), patch.object(mod, "get_dynamo_client", return_value=client), \
+         patch.object(mod, "fetch_in_scope_pmids",
+                      **(fetch_in_scope or {"return_value": [str(p) for p in range(1, 4)]})), \
+         patch.object(mod, "scan_impact_pmids", return_value=set()), \
+         patch.object(mod, "scan_invalid_pmids", return_value=[]), \
+         patch.object(mod, "fetch_publications_for_enrichment", side_effect=lambda e, c: _fetch(c)), \
+         patch.object(mod, "generate_synopsis", return_value=syn), \
+         patch.object(mod, "get_table", return_value=table):
+        return mod.main(argv)
+
+
+def test_an_apply_run_writes_a_complete_ledger_row_with_spend_and_count():
+    table = MagicMock()
+    assert _main(["--apply"], client=MagicMock(), table=table) == 0
+    row = table.put_item.call_args.kwargs["Item"]
+    assert row["PK"] == "STAGE#stage_backfill_wide#GLOBAL" and row["status"] == "complete"
+    assert row["records_written"] == 3 and row["cost_observed_usd"] > 0
+
+
+def test_a_dry_run_writes_no_ledger_row():
+    table = MagicMock()
+    assert _main([], client=MagicMock(), table=table) == 0
+    table.put_item.assert_not_called()
+
+
+def test_a_crash_before_the_run_writes_a_failed_ledger_row_and_reraises():
+    table = MagicMock()
+    with pytest.raises(RuntimeError):
+        _main(["--apply"], client=MagicMock(), table=table,
+              fetch_in_scope={"side_effect": RuntimeError("reciterdb down")})
+    row = table.put_item.call_args.kwargs["Item"]
+    assert row["status"] == "failed" and "reciterdb down" in row["error_message"]
+
+
+def test_work_set_gates_on_the_reciter_research_article_flag():
+    assert "a.researchArticleV2 = 1" in mod.WORK_SET_SQL
+    assert "analysis_nih" not in mod.WORK_SET_SQL

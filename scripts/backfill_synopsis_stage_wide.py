@@ -8,7 +8,8 @@ returning synopsis + stage + confidence) over every other research article
 from 2020 onward and writes a stage-only ``IMPACT#`` row for each.
 
 Work set, from reciterdb: Academic Articles, ``articleYear >= 2020``, that
-NIH iCite marks as a research article and that have a real abstract (see
+ReCiter marks as a research article (``researchArticleV2 = 1``: iCite's
+research-article type, not a preprint) and that have a real abstract (see
 ``usable_abstract``: whitespace-only values and stubs such as "Not
 available." are not abstracts, and a stage read from the title alone must not
 be stored as ``translational_stage_source='abstract'``); minus any pmid that
@@ -50,7 +51,9 @@ import logging
 import statistics
 import sys
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -63,7 +66,8 @@ from sqlalchemy import text
 
 from pipeline_enrichment.synopsis import SYNOPSIS_MAX_CHARS, generate_synopsis
 from utils.db import get_engine
-from utils.dynamodb_helpers import get_dynamo_client, scan_invalid_pmids
+from utils import stage_records
+from utils.dynamodb_helpers import get_dynamo_client, get_table, scan_invalid_pmids
 from utils.iso_clock import now_iso
 from utils.llm_cost import cost_for
 from utils.sql_queries import fetch_publications_for_enrichment
@@ -75,6 +79,10 @@ IMPACT_PK_PREFIX = "IMPACT#pmid_"
 IMPACT_SK = "SCORE"
 STAGE_SOURCE = "abstract"
 ENRICHMENT_SCOPE = "stage_only"
+# STAGE# ledger row per --apply run (#528): STAGE#stage_backfill_wide#GLOBAL.
+# A failed row is what the daily drift evaluator alerts on.
+LEDGER_STAGE = "stage_backfill_wide"
+LEDGER_SCOPE = "GLOBAL"
 FETCH_CHUNK = 500
 WORKERS = 8
 # Shortest text that counts as an abstract, after collapsing whitespace. Below
@@ -86,7 +94,10 @@ MIN_ABSTRACT_CHARS = 50
 MAX_CONSECUTIVE_WRITE_ERRORS = 5
 
 # Same Academic Article / 2020 invariant as the daily job, widened from
-# "has a full-time-faculty author" to "iCite research article with an abstract".
+# "has a full-time-faculty author" to "ReCiter research article with an abstract".
+# researchArticleV2 is ReCiterDB's own flag (populateAnalysisSummaryTables_v2):
+# iCite's research-article type minus preprints. A paper iCite has not reached
+# yet is 0 and joins the work set on the first weekly run after iCite does (#528).
 #
 # The length test is a coarse pre-filter only (MySQL TRIM strips spaces, not
 # carriage returns, so it cannot express "non-blank"). Raw length is never
@@ -95,11 +106,10 @@ MAX_CONSECUTIVE_WRITE_ERRORS = 5
 WORK_SET_SQL = f"""
 SELECT a.pmid
 FROM analysis_summary_article a
-JOIN analysis_nih n ON n.pmid = a.pmid
 JOIN reporting_abstracts r ON r.pmid = a.pmid
 WHERE a.publicationTypeCanonical = 'Academic Article'
   AND a.articleYear >= 2020
-  AND n.is_research_article = 'True'
+  AND a.researchArticleV2 = 1
   AND CHAR_LENGTH(COALESCE(r.abstractVarchar, '')) >= {MIN_ABSTRACT_CHARS}
 ORDER BY a.pmid DESC
 """
@@ -312,7 +322,39 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="Stop submitting new papers once measured spend reaches this (default 25).")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    started_at, t0 = now_iso(), time.monotonic()
+    try:
+        rc, s = _backfill(args)
+    except Exception as e:
+        if args.apply:
+            _write_ledger(started_at, t0, None, f"{type(e).__name__}: {e}")
+        raise
+    if args.apply:
+        _write_ledger(started_at, t0, s, s["aborted"] or (
+            f"{s['write_errors']} write errors" if s["write_errors"] else ""))
+    return rc
 
+
+def _write_ledger(started_at: str, t0: float, s: Optional[dict[str, Any]], error: str) -> None:
+    """One STAGE# row for an --apply run: complete, or failed with the reason.
+    Never raises: the IMPACT# rows are already written either way."""
+    common = dict(
+        stage=LEDGER_STAGE, scope=LEDGER_SCOPE,
+        input_hash=stage_records.compute_input_hash(LEDGER_STAGE, {"started_at": started_at}),
+        started_at=started_at, duration_ms=int((time.monotonic() - t0) * 1000),
+        cost_observed_usd=Decimal(str(round(s["usd"], 4))) if s else Decimal("0"),
+    )
+    try:
+        if error:
+            stage_records.write_failed(get_table(), error_code="stage_backfill_failed",
+                                       error_message=error[:1000], **common)
+        else:
+            stage_records.write_complete(get_table(), records_written=s["written"], **common)
+    except Exception as e:  # noqa: BLE001
+        logger.error("could not write the STAGE# ledger row: %s", e)
+
+
+def _backfill(args) -> tuple[int, dict[str, Any]]:
     engine = get_engine()
     client = get_dynamo_client()
     in_scope = fetch_in_scope_pmids(engine)
@@ -366,7 +408,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"written: {s['written']}; already present: {s['already']}; write errors: {s['write_errors']}")
     else:
         print("dry run: nothing written")
-    return 1 if s["write_errors"] or s["aborted"] else 0
+    return (1 if s["write_errors"] or s["aborted"] else 0), s
 
 
 if __name__ == "__main__":
