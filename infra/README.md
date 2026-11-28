@@ -596,6 +596,27 @@ gitignored, so **build the image from a checkout that has them**;
 `.dockerignore` re-includes them, and a run whose image lacks covered drafts
 sends a Teams WARN and leaves those areas unassigned.
 
+**Grant stages** (`pipeline_area_signals/stage.py`): after the drain, a stage
+pass gives every full-text grant (`mode` `full` with an abstract of at least 50
+characters) a translational stage: one extra call with the publication synopsis
+prompt (the one the 2026-11-16 stage pilot validated), of which only the stage
+and confidence are kept. It UpdateItems the existing `AREASIGNAL#grant:` row
+with `translational_stage` (T0, T1, T2, T3-4 or NA),
+`translational_stage_confidence` (high, medium or low; omitted when invalid),
+`translational_stage_source` (`abstract`) and `stage_prompt_version`. The grant
+synopsis and area scores are untouched and `PROMPT_VERSION` does not move. A row
+whose `stage_prompt_version` is not `STAGE_PROMPT_VERSION` is due, so the pass
+is both the one-time catch-up (about 1,400 grants, about $4) and the nightly
+fill for newly scored grants; a re-score or an assign-only rewrite keeps the
+stored stage. A response with no valid stage writes nothing and is asked again
+the next night. Title-only grants and trials get no call. The pass shares the
+run's ceiling and has its own breaker checks; it is skipped when the drain hit
+the ceiling or the breaker. `--dry-run` reports `grant_stages_due` and
+`estimated_stage_usd`; the STAGE# row carries `grant_stages_written`,
+`grant_stages_invalid`, `grant_stage_errors`, `grant_stages_not_reached` and
+`grant_stages_carried`. The task role already allows it: `GetItem` and
+`UpdateItem` on `AREASIGNAL#*`.
+
 ### One-time deploy (in order)
 
 0. **Build and push an image that contains `pipeline_area_signals`** (step 0 of
