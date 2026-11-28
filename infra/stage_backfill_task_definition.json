@@ -1,0 +1,94 @@
+{
+  "$schema_note": "ECS Fargate task definition for the WEEKLY WIDE STAGE BACKFILL (#528; `python -m scripts.backfill_synopsis_stage_wide --apply --max-usd 10`). Gives a synopsis and a translational stage (a stage-only IMPACT# row) to research articles the daily enrichment job never reaches because they have no full-time-faculty author. The first run was operator-launched on 2026-11-18/19 (67,752 rows); this weekly run picks up papers that entered ReciterDB, or that iCite classified, since then. Idempotent: every write is a PutItem conditional on attribute_not_exists(PK), and the work set already excludes every pmid with an IMPACT# or INVALID# row, so a week's run only pays for that week's new papers (about $0.0027 each). `--max-usd 10` is the per-run hard stop. Each run writes a STAGE#stage_backfill_wide#GLOBAL ledger row; a failed row is what reciterai-drift-daily alerts on. Scheduled by EventBridge rule `reciterai-stage-backfill-weekly` (see eventbridge.json); EventBridge Input is NOT forwarded to ECS targets, so the command below IS the weekly invocation. Same image, task role, secrets and log group as reciterai-enrichment: the enrichment task role already carries Scan + PutItem on `reciterai` and the four secrets, so no new role. Logs land in /ecs/reciterai-enrichment under stream prefix `stage-backfill`.",
+  "family": "reciterai-stage-backfill",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "cpu": "512",
+  "memory": "2048",
+  "runtimePlatform": {
+    "operatingSystemFamily": "LINUX",
+    "cpuArchitecture": "X86_64"
+  },
+  "taskRoleArn": "{TASK_ROLE_ARN}",
+  "executionRoleArn": "{EXECUTION_ROLE_ARN}",
+  "containerDefinitions": [
+    {
+      "name": "reciterai-stage-backfill",
+      "image": "{IMAGE_URI}",
+      "essential": true,
+      "command": [
+        "python",
+        "-m",
+        "scripts.backfill_synopsis_stage_wide",
+        "--apply",
+        "--max-usd",
+        "10"
+      ],
+      "environment": [
+        {
+          "name": "AWS_DEFAULT_REGION",
+          "value": "us-east-1"
+        },
+        {
+          "name": "RECITERAI_ALERT_MENTION_UPN",
+          "value": "paa2013@med.cornell.edu"
+        },
+        {
+          "name": "RECITERAI_ALERT_MENTION_NAME",
+          "value": "Paul Albert"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "DB_HOST",
+          "valueFrom": "{DB_SECRET_ARN}:DB_HOST::"
+        },
+        {
+          "name": "DB_USERNAME",
+          "valueFrom": "{DB_SECRET_ARN}:DB_USERNAME::"
+        },
+        {
+          "name": "DB_PASSWORD",
+          "valueFrom": "{DB_SECRET_ARN}:DB_PASSWORD::"
+        },
+        {
+          "name": "DB_NAME",
+          "valueFrom": "{DB_SECRET_ARN}:DB_NAME::"
+        },
+        {
+          "name": "OPENAI_API_KEY",
+          "valueFrom": "{OPENAI_SECRET_ARN}:OPENAI_API_KEY::"
+        },
+        {
+          "name": "RECITERAI_TEAMS_WEBHOOK_URL",
+          "valueFrom": "{TEAMS_WEBHOOK_SECRET_ARN}"
+        },
+        {
+          "name": "AWS_BEARER_TOKEN_BEDROCK",
+          "valueFrom": "{BEDROCK_API_KEY_SECRET_ARN}"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/reciterai-enrichment",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "stage-backfill",
+          "awslogs-create-group": "true"
+        }
+      }
+    }
+  ],
+  "deploy_notes": {
+    "placeholders": {
+      "{TASK_ROLE_ARN}": "arn:aws:iam::{ACCOUNT_ID}:role/reciterai-enrichment-task (reused; see the schema note).",
+      "{EXECUTION_ROLE_ARN}": "arn:aws:iam::{ACCOUNT_ID}:role/ecsTaskExecutionRole, as for enrichment.",
+      "{IMAGE_URI}": "The same `reciterai-enrichment` ECR image tag the enrichment task runs, built from a main that contains this change (#528). Merging changes nothing in ECR.",
+      "secrets": "Identical to infra/ecs_task_definition.json: fill the same secret ARNs."
+    },
+    "sizing": "0.5 vCPU / 2 GB. NOT MEASURED. Holds the PK of every IMPACT# row (about 300k strings) and the in-scope pmid list (about 85k); the model calls are Bedrock I/O over 8 threads.",
+    "plumbing_gate": "Override `containerOverrides[].command` (container `reciterai-stage-backfill`) to `[\"python\",\"-m\",\"scripts.backfill_synopsis_stage_wide\",\"--limit\",\"5\"]` for a dry run: it proves the image, reciterdb, the DynamoDB scans and Bedrock while writing nothing (it still pays for 5 calls)."
+  }
+}

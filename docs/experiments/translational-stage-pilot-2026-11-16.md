@@ -103,14 +103,14 @@ Corpus sizes in reciterdb on 2026-11-16: 287,274 Academic Articles; 268,628 with
 
 - Label the papers that already have a synopsis (from the synopsis alone).
 - Leave NA and low-confidence papers unlabelled downstream.
-- Run the wide backfill below with `--apply`; it is committed but has only been dry-run.
+- ~~Run the wide backfill below with `--apply`.~~ Done 2026-11-18/19 (67,752 rows). It now runs weekly (#528).
 - Clinical trials need no model: ClinicalTrials.gov phase and study type map onto the stages directly. Awarded grants would need their own pass over title and abstract.
 
 ## Wide backfill (stage-only rows)
 
 `scripts/backfill_synopsis_stage_wide.py` gives a synopsis and a stage to research articles the daily job never reaches, because the daily job only enriches papers with a full-time-faculty author.
 
-- Work set: Academic Articles from 2020 onward that iCite marks as a research article (`analysis_nih.is_research_article = 'True'`) and that have an abstract of at least 50 characters once whitespace is collapsed, minus every pmid that already has an `IMPACT#` row, minus every `INVALID#` pmid. The length floor drops values that are not abstracts (a lone carriage return, "Not available.", "[Figure: see text].", one-symbol stubs); those papers get no model call and no row, since a stage read from the title alone would be mislabelled `translational_stage_source = abstract`. On 2026-11-18 that was 78,466 in scope, 9,732 with a row already, 957 invalid, 67,777 remaining.
+- Work set: Academic Articles from 2020 onward that ReCiter marks as a research article (`analysis_summary_article.researchArticleV2 = 1`: iCite's research-article type, not a preprint; #528 switched from `analysis_nih.is_research_article`, same set today) and that have an abstract of at least 50 characters once whitespace is collapsed, minus every pmid that already has an `IMPACT#` row, minus every `INVALID#` pmid. The length floor drops values that are not abstracts (a lone carriage return, "Not available.", "[Figure: see text].", one-symbol stubs); those papers get no model call and no row, since a stage read from the title alone would be mislabelled `translational_stage_source = abstract`. On 2026-11-18 that was 78,466 in scope, 9,732 with a row already, 957 invalid, 67,777 remaining.
 - Each paper goes through `generate_synopsis`, the same call and prompt the daily job uses. A 20-paper dry run cost $0.0027 per paper, with a valid stage on all 20 and no synopsis over 120 characters.
 - Each write is a PutItem conditional on `attribute_not_exists(PK)`, so it cannot overwrite a row the daily job wrote. If one of these papers later gains a faculty author, the daily job's unconditional write replaces the stage-only row with a full one.
 - A paper whose call fails, or that gets no valid stage, gets no row and is retried by the next run. `--max-usd` (default 25) stops the run once measured spend reaches it; re-running continues from where it stopped.

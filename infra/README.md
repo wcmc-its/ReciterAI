@@ -810,6 +810,33 @@ is why the rule stays DISABLED until the seeded publish run has succeeded.
 - **No Fargate task timeout.** A hung run runs until stopped and holds the lock
   for up to 24h. The step-8 alarm does not fire on a hang.
 
+## Wide stage backfill launch path
+
+The **weekly wide stage backfill** (`python -m scripts.backfill_synopsis_stage_wide --apply --max-usd 10`,
+family `reciterai-stage-backfill`, rule `reciterai-stage-backfill-weekly` at Wednesday 12:00 UTC, #528)
+gives a stage-only `IMPACT#` row to research articles with no full-time-faculty author, which the daily
+enrichment job never reaches. The one-off run on 2026-11-18/19 wrote 67,752 rows; the weekly run covers
+papers that entered ReciterDB, or that iCite classified (`researchArticleV2`), since then. Every write is
+conditional on the row not existing, so a run only pays for new papers (about $0.0027 each). Each
+`--apply` run writes a `STAGE#stage_backfill_wide#GLOBAL` row; a failed row is what
+`reciterai-drift-daily` alerts on.
+
+It reuses the enrichment task role, secrets, image and log group (`/ecs/reciterai-enrichment`, stream
+prefix `stage-backfill`), so there is no new role or log group.
+
+### One-time deploy (in order)
+
+1. **Image:** the `reciterai-enrichment` tag the enrichment task runs must be built from a main that
+   contains #528.
+2. **Register the task definition:** fill `infra/stage_backfill_task_definition.json`'s placeholders with
+   the same values as `infra/ecs_task_definition.json`, then `aws ecs register-task-definition`.
+3. **Dry run:** RunTask with the `plumbing_gate` override from the task definition (`--limit 5`, no
+   `--apply`). It writes nothing.
+4. **RunTask grant:** add `ecs:RunTask` on `task-definition/reciterai-stage-backfill:*` to
+   `reciterai-eventbridge-invoke-ecs`. `iam:PassRole` on `reciterai-enrichment-task` and
+   `ecsTaskExecutionRole` is already there.
+5. **Wire the schedule:** `scripts/deploy_cron.sh --rule reciterai-stage-backfill-weekly`.
+
 ## D-10 migration trigger — when to adopt CDK
 
 The single-file approach is correct only while ReciterAI's AWS surface

@@ -194,5 +194,5 @@ def test_rule_is_weekly_and_enabled_after_the_seed_run(rule):
 
 def test_invoke_role_notes_name_the_new_family():
     notes = json.loads(EB_PATH.read_text())["deploy_notes"]["iam"]
-    assert "tools" in notes and "ALL SIX" in notes
+    assert "tools" in notes and "ALL SEVEN" in notes
     assert "tools_task_iam_policy.json" in notes
