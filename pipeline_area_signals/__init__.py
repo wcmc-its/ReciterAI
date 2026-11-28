@@ -14,5 +14,7 @@ Modules:
 - ``drain``: the ``AREAINPUT`` queue (selection, status re-read, marking).
 - ``subareas``: subarea assignment per qualifying area (the publication
   classifier with a grant or trial prompt), including the assign-only refresh.
+- ``stage``: a translational stage for full-text grants (one publication-prompt
+  call; only its stage and confidence are kept), set on the AREASIGNAL row.
 - ``run``: the daily entrypoint (``python -m pipeline_area_signals.run``).
 """

@@ -688,3 +688,18 @@ def test_dry_run_estimates_a_full_score_when_the_row_is_missing(ctx):
     assert summary["estimated_assign_calls"] == calls
     assert Decimal(summary["estimated_usd"]) == (
         run_mod.EST_SCORE_USD + run_mod.EST_SYNOPSIS_USD + run_mod.EST_ASSIGN_USD * calls)
+
+
+def test_assign_only_rewrite_keeps_a_grant_stage(ctx):
+    from pipeline_area_signals import stage
+    item, ih = scored_input("g1")
+    attrs = stage.stage_attrs("T2", "medium")
+    row = signal_row(key="g1", input_hash=ih, taxonomy_version=TV, **attrs)
+    table = make_table([item, row])
+    fake = FakeConverse(assignments={T0: [{"subtopic_id": "t0_gamma", "confidence": 0.8}]})
+    code, summary, _ = do_run(table, fake, ctx)
+    assert code == 0 and summary["outcomes"] == {run_mod.OUTCOME_SUBAREAS: 1}
+    assert table.put_item.called   # the row was rewritten
+    stored = table.store[(row["PK"], "META")]
+    assert stored["topic_scores"][0]["primary_subtopic_id"] == "t0_gamma"
+    assert {a: stored.get(a) for a in stage.STAGE_ATTRS} == attrs

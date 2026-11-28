@@ -134,6 +134,31 @@ def put_signal(table, item: dict) -> None:
     table.put_item(Item=item)
 
 
+def set_stage(table, kind: str, text_key: str, attrs: dict) -> bool:
+    """SET a grant's stage attributes (``stage.stage_attrs``) on its existing
+    AREASIGNAL row; a confidence the new read lacks is removed. Never creates
+    a row: False when it is gone."""
+    names = {f"#a{n}": attr for n, attr in enumerate(sorted(attrs))}
+    values = {f":v{n}": attrs[attr] for n, attr in enumerate(sorted(attrs))}
+    expression = "SET " + ", ".join(f"#a{n} = :v{n}" for n in range(len(names)))
+    if "translational_stage_confidence" not in attrs:
+        expression += " REMOVE translational_stage_confidence"
+    try:
+        table.update_item(
+            Key={"PK": signal_pk(kind, text_key), "SK": SIGNAL_SK},
+            UpdateExpression=expression,
+            ConditionExpression="attribute_exists(PK)",
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            log.info("AREASIGNAL %s:%s is gone; stage not written", kind, text_key)
+            return False
+        raise
+
+
 def _conditional_update(table, sk: str, expression: str, names: Optional[dict],
                         values: dict) -> bool:
     """UpdateItem that never recreates a deleted row. False when it was gone."""

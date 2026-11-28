@@ -30,17 +30,30 @@ Order of a run:
    breaker: the run stops, the held items are released with no attempt counted,
    the STAGE# row is ``failed`` and Teams gets an ERROR. A total outage
    therefore never walks the queue to ``failed``.
-5. Cost: every call is recorded from its own response (``signals``), and the
-   run stops launching new batches once the next batch's estimate would cross
-   ``--max-cost-usd``. What it did not reach stays due for the next run.
-6. One ``STAGE#area_signals#GLOBAL`` row per run (measured cost, counts) for
+5. Stage pass (``stage``): once the drain is done, every full-text grant
+   (``mode == "full"`` with a usable abstract) whose AREASIGNAL row lacks the
+   current ``stage.STAGE_PROMPT_VERSION`` gets one publication-prompt call, and
+   a valid stage is SET on the existing row (``translational_stage``,
+   ``translational_stage_confidence``, ``translational_stage_source``,
+   ``stage_prompt_version``). Rows this run just wrote are included, so a new
+   grant is staged the night it is scored. A re-score keeps the stored row's
+   stage (same text key, same text); the assign-only path rewrites a copy of
+   the row, so it keeps it too. Title-only grants and trials get no call. The
+   pass runs only when the drain neither hit the ceiling nor opened the breaker;
+   it has its own systemic-error and ``BREAKER_STREAK`` checks.
+6. Cost: every call is recorded from its own response (``signals``), and the
+   run stops launching new batches (scoring or stage) once the next batch's
+   estimate would cross ``--max-cost-usd``. What it did not reach stays due for
+   the next run.
+7. One ``STAGE#area_signals#GLOBAL`` row per run (measured cost, counts) for
    SPS's /edit/etl-status board, and a Teams alert when the run failed, an item
    reached ``failed``, or the cost ceiling stopped the drain.
 
-``--dry-run`` lists what is due, the estimated assign calls and the estimated
-cost; it makes no model call and writes nothing (no status updates, no
-AREASIGNAL rows, no STAGE# row). It reads the AREASIGNAL row of each item due
-for subareas only, to count that item's stale areas exactly.
+``--dry-run`` lists what is due, the estimated assign calls, the grant stages
+due and the estimated cost; it makes no model call and writes nothing (no status
+updates, no AREASIGNAL rows, no STAGE# row). It reads the AREASIGNAL row of each
+item due for subareas, to count that item's stale areas exactly, and of each
+full-text grant, to count the stages due.
 
 Exit codes: 0 when the run completed (including item failures and a ceiling
 stop, which are reported, not fatal); 1 when it could not run or the breaker
@@ -60,7 +73,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Optional
 
-from pipeline_area_signals import drain, signals, subareas
+from pipeline_area_signals import drain, signals, stage, subareas
 from pipeline_enrichment import alerting
 from utils import stage_records
 from utils.iso_clock import now_iso
@@ -129,6 +142,22 @@ class Outcome:
     assign_only: bool = False          # an ERROR from the assign-only path
     assign_calls: int = 0
     subareas_incomplete: bool = False  # scored, but some area's call failed
+    stage_carried: bool = False        # re-scored row kept the stored row's stage
+
+
+STAGE_WRITTEN = "written"   # stage attributes SET on the row
+STAGE_INVALID = "invalid"   # the call answered, but with no valid stage; nothing written
+STAGE_GONE = "gone"         # the row disappeared after selection; nothing written
+STAGE_ERROR = "error"       # the call failed; nothing written, asked again next run
+
+
+@dataclass
+class StageOutcome:
+    sk: str
+    status: str
+    usage: list = field(default_factory=list)
+    error: Optional[str] = None
+    systemic: Optional[str] = None
 
 
 def expected_assign_calls(item: dict, ctx: subareas.SubareaContext) -> int:
@@ -252,6 +281,8 @@ def process_one(table, item: dict, *, pool: _ClientPool, taxonomy: dict, int_to_
 
     existing = drain.get_signal(table, inp.kind, inp.text_key)
     if _row_is_current(existing, fresh, taxonomy_version):
+        # The assign-only path rewrites a copy of the stored row, so its stage
+        # attributes stay.
         # Crash recovery, or (REASON_SUBAREA) a subarea refresh: the scores are
         # current, so only stale areas are re-assigned.
         return _assign_only(table, fresh, existing, inp, reason=reason, pool=pool, ctx=ctx,
@@ -272,6 +303,10 @@ def process_one(table, item: dict, *, pool: _ClientPool, taxonomy: dict, int_to_
                        estimated_usd=getattr(exc, "estimated_usd", Decimal("0")),
                        error=error, attempts=attempts, systemic=systemic)
 
+    # Same key, same title and abstract: the stored row's stage still applies
+    # (an out-of-date one is refreshed by the stage pass).
+    carried = stage.carry_over(existing, result.item)
+
     # Subareas for the fresh scores. A failed area does not fail the item: the
     # row is stored with what succeeded and subarea_version is left unset, so
     # the next run re-assigns only the missing areas (assign-only path).
@@ -284,7 +319,47 @@ def process_one(table, item: dict, *, pool: _ClientPool, taxonomy: dict, int_to_
     return Outcome(sk, kind, OUTCOME_SCORED, usage=result.usage + assign_usage,
                    estimated_usd=result.estimated_usd,
                    content_filtered=bool(result.item.get("scorer_fallback_model")),
-                   assign_calls=assigned.calls, subareas_incomplete=bool(assigned.errors))
+                   assign_calls=assigned.calls, subareas_incomplete=bool(assigned.errors),
+                   stage_carried=carried)
+
+
+def stage_candidates(listed: list[dict], kinds: tuple) -> list[dict]:
+    """AREAINPUT items whose AREASIGNAL row gets a stage (``stage.wants_stage``),
+    oldest first. Which of them need a call depends on their rows."""
+    if "grant" not in kinds:
+        return []
+    out = []
+    for item in listed:
+        if not stage.wants_stage(item):
+            continue
+        try:
+            signals.AreaInput.from_item(item)
+        except signals.InvalidInput:
+            continue  # the scoring path marks it failed
+        out.append(item)
+    return sorted(out, key=lambda i: (str(i.get("created_at") or ""), str(i.get("SK") or "")))
+
+
+def _signal_row(table, item: dict) -> Optional[dict]:
+    return drain.get_signal(table, str(item.get("kind")), str(item.get("text_key")))
+
+
+def stage_one(table, item: dict, *, pool: _ClientPool) -> StageOutcome:
+    """One grant's stage call and, when it returns a valid stage, the UpdateItem."""
+    sk = str(item.get("SK") or "")
+    inp = signals.AreaInput.from_item(item)
+    read = stage.read_stage(inp, pool.get())
+    if read.error:
+        log.warning("ERROR %s stage%s: %s", sk,
+                    f" (system-wide: {read.systemic})" if read.systemic else "", read.error)
+        return StageOutcome(sk, STAGE_ERROR, usage=read.usage, error=read.error,
+                            systemic=read.systemic)
+    if not read.stage:
+        log.info("%s: no valid stage in the response; asked again next run", sk)
+        return StageOutcome(sk, STAGE_INVALID, usage=read.usage)
+    written = drain.set_stage(table, inp.kind, inp.text_key,
+                              stage.stage_attrs(read.stage, read.confidence))
+    return StageOutcome(sk, STAGE_WRITTEN if written else STAGE_GONE, usage=read.usage)
 
 
 def _write_stage_row(table, *, ok: bool, started_at: str, t0: float, cost: Decimal,
@@ -383,6 +458,8 @@ def run(
         n = expected_assign_calls(item, ctx) if calls is None else calls
         return estimate_item_usd(item, reason, assign_calls=n)
 
+    candidates = stage_candidates(listed, kinds)
+
     if dry_run:
         # Exact stale-area counts for subarea refreshes (one GetItem each); the
         # per-kind expectation for items that are scored first.
@@ -402,11 +479,25 @@ def run(
                 calls = expected_assign_calls(item, ctx)
             assign_calls += calls
             estimate += item_estimate(item, reason, calls)
+        # Stage pass: a row lacking the current stage version, or a row this
+        # run is about to write for the first time (one GetItem each).
+        due_sks = {str(i.get("SK") or "") for i, _ in due}
+        stage_due = 0
+        for item in candidates:
+            row = _signal_row(table, item)
+            if stage.needs_stage(row) or (row is None and str(item.get("SK") or "") in due_sks):
+                stage_due += 1
+        if limit is not None:
+            stage_due = min(stage_due, limit)
+        stage_estimate = stage.EST_STAGE_USD * stage_due
+        estimate += stage_estimate
         summary = {
             "run_status": "dry_run", "taxonomy_version": taxonomy_version,
             "preflight_ok": preflight_ok, "preflight": preflight_msg,
             "due": len(due), "by_reason": dict(by_reason), "by_kind_mode": dict(by_kind_mode),
             "estimated_assign_calls": assign_calls,
+            "grant_stages_due": stage_due, "estimated_stage_usd": str(stage_estimate),
+            "stage_prompt_version": stage.STAGE_PROMPT_VERSION,
             "estimated_usd": str(estimate), "max_cost_usd": str(max_cost_usd),
             "would_stop_at_ceiling": estimate > max_cost_usd,
             **subarea_info,
@@ -424,6 +515,8 @@ def run(
     content_filtered = 0
     assign_calls = 0
     subareas_incomplete = 0
+    stage_counts: Counter = Counter()
+    stage_estimate = Decimal("0")
     failures: list[str] = []
     budget_stopped = False
     run_error: Optional[str] = None
@@ -432,6 +525,13 @@ def run(
 
     def spent() -> Decimal:
         return acc.total_usd + estimated_extra
+
+    def record_usage(usage: list) -> None:
+        for model, tin, tout in usage:
+            try:
+                acc.record(model=model, input_tokens=tin, output_tokens=tout)
+            except Exception as exc:  # noqa: BLE001 - unknown model price
+                log.warning("cost not recorded for %s: %s", model, exc)
 
     def write_failure(o: Outcome) -> None:
         if o.assign_only:
@@ -482,15 +582,12 @@ def run(
                            for item, _ in batch]
                 for fut in futures:
                     outcome = fut.result()
-                    for model, tin, tout in outcome.usage:
-                        try:
-                            acc.record(model=model, input_tokens=tin, output_tokens=tout)
-                        except Exception as exc:  # noqa: BLE001 - unknown model price
-                            log.warning("cost not recorded for %s: %s", model, exc)
+                    record_usage(outcome.usage)
                     estimated_extra += outcome.estimated_usd
                     content_filtered += int(outcome.content_filtered)
                     assign_calls += outcome.assign_calls
                     subareas_incomplete += int(outcome.subareas_incomplete)
+                    stage_counts["carried"] += int(outcome.stage_carried)
                     if outcome.status == OUTCOME_ERROR:
                         held.append(outcome)
                         if breaker is None and outcome.systemic:
@@ -510,8 +607,51 @@ def run(
                 if breaker:
                     log.error("circuit breaker open, stopping the run: %s", breaker)
                     break
-        if breaker is None:
-            flush_held()
+            if breaker is None:
+                flush_held()
+
+            # Stage pass: every full-text grant whose row lacks the current
+            # stage version, rows this run just wrote included. Only once the
+            # scoring drain finished inside the ceiling; what it does not reach
+            # stays without a stage until the next run.
+            if breaker is None and not budget_stopped and candidates:
+                step = max(1, workers)
+                rows = list(ex.map(lambda i: _signal_row(table, i), candidates))
+                stage_queue = [i for i, row in zip(candidates, rows) if stage.needs_stage(row)]
+                if limit is not None:
+                    stage_queue = stage_queue[:limit]
+                stage_counts["due"] = len(stage_queue)
+                stage_estimate = stage.EST_STAGE_USD * len(stage_queue)
+                streak = 0
+                for start in range(0, len(stage_queue), step):
+                    batch = stage_queue[start:start + step]
+                    batch_estimate = stage.EST_STAGE_USD * len(batch)
+                    if spent() + batch_estimate > max_cost_usd:
+                        budget_stopped = True
+                        stage_counts["not_reached"] = len(stage_queue) - start
+                        log.warning("cost ceiling: spent $%s + next stage batch ~$%s > $%s; "
+                                    "%d grant stage(s) left for the next run", spent(),
+                                    batch_estimate, max_cost_usd, len(stage_queue) - start)
+                        break
+                    futures = [ex.submit(stage_one, table, item, pool=pool) for item in batch]
+                    for fut in futures:
+                        so = fut.result()
+                        record_usage(so.usage)
+                        if so.status != STAGE_ERROR:
+                            streak = 0
+                            stage_counts[so.status] += 1
+                            continue
+                        streak += 1
+                        stage_counts[STAGE_ERROR] += 1
+                        if breaker is None and so.systemic:
+                            breaker = f"stage pass: {so.systemic} ({so.sk}: {so.error})"
+                        elif breaker is None and streak >= BREAKER_STREAK:
+                            breaker = (f"stage pass: {streak} consecutive stage failures with "
+                                       f"no success; last: {so.sk}: {so.error}")
+                    if breaker:
+                        stage_counts["not_reached"] = len(stage_queue) - start - len(batch)
+                        log.error("circuit breaker open, stopping the stage pass: %s", breaker)
+                        break
     except Exception as exc:  # noqa: BLE001 - a table/IO failure ends the run
         run_error = f"{type(exc).__name__}: {exc}"
         log.exception("area signals run failed")
@@ -534,9 +674,19 @@ def run(
         "content_filter_fallbacks": content_filtered,
         "assign_calls": assign_calls,
         "subareas_incomplete": subareas_incomplete,
+        "stage_prompt_version": stage.STAGE_PROMPT_VERSION,
+        "estimated_stage_usd": str(stage_estimate),
+        "grant_stages_due": stage_counts["due"],
+        "grant_stages_written": stage_counts[STAGE_WRITTEN],
+        "grant_stages_invalid": stage_counts[STAGE_INVALID],
+        "grant_stage_errors": stage_counts[STAGE_ERROR],
+        "grant_stages_gone": stage_counts[STAGE_GONE],
+        "grant_stages_not_reached": stage_counts["not_reached"],
+        "grant_stages_carried": stage_counts["carried"],
         **subarea_info,
     }
-    records_written = counts[OUTCOME_SCORED] + counts[OUTCOME_SUBAREAS]
+    records_written = (counts[OUTCOME_SCORED] + counts[OUTCOME_SUBAREAS]
+                       + stage_counts[STAGE_WRITTEN])
     _write_stage_row(table, ok=run_error is None, started_at=started_at, t0=t0, cost=spent(),
                      records_written=records_written, taxonomy_version=taxonomy_version,
                      details=details, error=run_error)
@@ -580,7 +730,8 @@ def main(argv=None) -> int:
     ap.add_argument("--max-cost-usd", type=Decimal, default=None,
                     help=f"per-run ceiling (default ${DEFAULT_MAX_COST_USD}, or ${MAX_COST_ENV})")
     ap.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
-    ap.add_argument("--limit", type=int, default=None, help="score at most N due items")
+    ap.add_argument("--limit", type=int, default=None,
+                    help="score at most N due items, and stage at most N grants")
     ap.add_argument("--kind", choices=signals.KINDS, default=None, help="only this kind")
     ap.add_argument("--requeue-failed", action="store_true",
                     help="also score items in status 'failed' (attempts reset), e.g. after "
