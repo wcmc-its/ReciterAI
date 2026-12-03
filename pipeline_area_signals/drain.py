@@ -89,6 +89,10 @@ def due_reason(item: dict, taxonomy_version: str, *,
             return REASON_PROMPT
         if subarea_version is not None and item.get("subarea_version") != subarea_version:
             return REASON_SUBAREA
+        # Given up on after MAX_ATTEMPTS (mark_subareas stamped the version and
+        # left the error): re-queued on request, like a failed item.
+        if requeue_failed and subarea_version is not None and item.get("subarea_error"):
+            return REASON_SUBAREA
     if status == STATUS_FAILED and requeue_failed:
         return REASON_REQUEUED
     return None

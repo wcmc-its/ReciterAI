@@ -507,6 +507,15 @@ def _strip_json_fences(text: str) -> str:
     return stripped.strip()
 
 
+class ClassifierNoTextError(ValueError):
+    """The classifier reply carried no text block; ``stop_reason`` says why
+    (``content_filtered`` when Bedrock's safety filter blocked it)."""
+
+    def __init__(self, stop_reason):
+        self.stop_reason = stop_reason
+        super().__init__(f"classifier reply has no text block (stopReason={stop_reason})")
+
+
 def classify_activity(
     client: BedrockClient,
     activity: dict,
@@ -560,7 +569,7 @@ def classify_activity(
     blocks = raw["output"]["message"]["content"]
     text = next((b["text"] for b in blocks if "text" in b), None)
     if text is None:
-        raise ValueError(f"classifier reply has no text block (stopReason={raw.get('stopReason')})")
+        raise ClassifierNoTextError(raw.get("stopReason"))
     usage = raw.get("usage", {}) or {}
 
     cleaned = _strip_json_fences(text)

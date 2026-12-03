@@ -734,8 +734,9 @@ def main(argv=None) -> int:
                     help="score at most N due items, and stage at most N grants")
     ap.add_argument("--kind", choices=signals.KINDS, default=None, help="only this kind")
     ap.add_argument("--requeue-failed", action="store_true",
-                    help="also score items in status 'failed' (attempts reset), e.g. after "
-                         "an outage that failed them")
+                    help="also score items in status 'failed' (attempts reset), and "
+                         "re-assign subareas the run gave up on, e.g. after an outage "
+                         "that failed them")
     args = ap.parse_args(argv)
 
     from utils.dynamodb_helpers import get_table  # noqa: PLC0415

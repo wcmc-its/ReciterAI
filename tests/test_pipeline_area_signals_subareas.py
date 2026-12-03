@@ -21,6 +21,7 @@ from botocore.exceptions import ClientError
 import assign_subtopics as ast
 import score_publications as sp
 from pipeline_area_signals import drain, prompts, run as run_mod, signals, subareas
+from pipeline_enrichment import llm_call
 from prompts.subtopic_assignment import ASSIGNMENT_SYSTEM_PROMPT, BUILD_ASSIGNMENT_USER_MESSAGE
 from test_pipeline_area_signals_run import inp, make_table
 from utils.bedrock_client import BedrockClient, HAIKU_MODEL, THINKING_HEADROOM_BY_EFFORT
@@ -57,7 +58,9 @@ class FakeConverse:
     ``fail_topics`` raises a (non-systemic) ValidationException for those topics.
     """
 
-    def __init__(self, assignments=None, fail_topics=(), dense=None, subarea_content=None):
+    def __init__(self, assignments=None, fail_topics=(), dense=None, subarea_content=None,
+                 stop_reason="end_turn"):
+        self.stop_reason = stop_reason
         self.assignments = assignments or {}
         self.subarea_content = subarea_content   # topic -> content blocks, overriding the reply
         self.fail_topics = set(fail_topics)
@@ -76,7 +79,7 @@ class FakeConverse:
             if self.subarea_content is not None:
                 return {"output": {"message": {"content": self.subarea_content(topic)}},
                         "usage": {"inputTokens": 4574, "outputTokens": 121},
-                        "stopReason": "end_turn"}
+                        "stopReason": self.stop_reason}
             return _resp({"pmid": "x", "topic_id": topic,
                           "assignments": self.assignments.get(topic, [])})
         if "synopses" in system:
@@ -389,6 +392,53 @@ def test_assign_writes_the_contract_fields(ctx):
     user = fake.calls[0][3]
     assert "- pmid: grant:k1" in user and "- title: Grant title" in user
     assert "- synopsis: Stored synopsis" in user
+
+
+def _filtered(topic):
+    return []
+
+
+def test_content_filtered_reply_falls_back_to_openai_and_is_metered(ctx, monkeypatch):
+    fake = FakeConverse(subarea_content=_filtered, stop_reason="content_filtered")
+    seen = []
+
+    def openai(system, user, _client, _max, err):
+        seen.append((system, user, err.stop_reason))
+        return llm_call.LLMCallResult(
+            text=json.dumps({"assignments": [{"subtopic_id": "t0_beta", "confidence": 0.8}]}),
+            input_tokens=900, output_tokens=40, model=llm_call.GPT5_MODEL)
+
+    monkeypatch.setattr(llm_call, "_openai_fallback", openai)
+    client = metered(fake)
+    res = subareas.assign(signal_row(scores=[(T0, 0.8)]), title="t", client=client, ctx=ctx)
+    assert res.errors == []
+    assert res.item["topic_scores"][0]["primary_subtopic_id"] == "t0_beta"
+    assert T0 in res.item["subarea_versions"]
+    # Same prompt as the blocked Bedrock call, and the spend is on the meter.
+    assert seen == [(fake.calls[0][2], fake.calls[0][3], "content_filtered")]
+    assert (llm_call.GPT5_MODEL, 900, 40) in client.usage
+
+
+def test_content_filtered_with_a_failed_fallback_is_a_failed_area(ctx, monkeypatch):
+    def boom(*a):
+        raise RuntimeError("fallback also failed")
+
+    monkeypatch.setattr(llm_call, "_openai_fallback", boom)
+    fake = FakeConverse(subarea_content=_filtered, stop_reason="content_filtered")
+    res = subareas.assign(signal_row(scores=[(T0, 0.8)]), title="t", client=metered(fake), ctx=ctx)
+    assert [t for t, _m in res.errors] == [T0]
+    assert T0 not in res.item["subarea_versions"]
+
+
+def test_requeue_failed_brings_back_a_given_up_subarea_item():
+    item = {"status": drain.STATUS_SCORED, "taxonomy_version": "tv",
+            "prompt_version": prompts.PROMPT_VERSION, "subarea_version": "sv",
+            "subarea_error": "subareas: t0: content_filtered"}
+    assert drain.due_reason(item, "tv", subarea_version="sv") is None
+    assert drain.due_reason(item, "tv", subarea_version="sv",
+                            requeue_failed=True) == drain.REASON_SUBAREA
+    item.pop("subarea_error")
+    assert drain.due_reason(item, "tv", subarea_version="sv", requeue_failed=True) is None
 
 
 def test_a_failed_call_strips_the_area_and_leaves_it_stale(ctx):
