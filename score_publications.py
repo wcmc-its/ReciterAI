@@ -712,6 +712,44 @@ def _dense_score(bedrock: BedrockClient, dense_prompt: str) -> tuple[dict, str |
             raise
 
 
+def _screen(bedrock: BedrockClient, pub: dict, taxonomy: dict) -> tuple[dict, str | None]:
+    """Run the screening pass for one publication.
+
+    Haiku first. On BedrockEmptyContentError (the safety filter; it repeats on
+    every retry of the same text) falls back once to OpenAI on the same system
+    and user prompt, as `_dense_score` does. Returns (raw_screening,
+    fallback_model); a failed fallback raises, tagged as content-filtered.
+    """
+    system, user = make_screening_system(taxonomy), make_screening_user(pub)
+    try:
+        return bedrock.call_json(
+            model=HAIKU_MODEL,
+            messages=[{"role": "user", "content": user}],
+            system=system,
+            cache_system=True,
+        ), None
+    except BedrockEmptyContentError as filter_err:
+        logger.info(
+            "Haiku content-filtered on screening "
+            f"(stopReason={filter_err.stop_reason!r}); "
+            f"falling back to {OPENAI_FALLBACK_MODEL}"
+        )
+        try:
+            completion = openai_call_with_retry(
+                get_openai_client(),
+                model=OPENAI_FALLBACK_MODEL,
+                system_prompt=system,
+                user_prompt=user,
+                response_format={"type": "json_object"},
+                max_completion_tokens=4096,
+            )
+            content = (completion.choices[0].message.content or "").strip()
+            return json.loads(re.sub(r'```json\n?|\n?```', '', content).strip()), OPENAI_FALLBACK_MODEL
+        except Exception as fallback_err:
+            fallback_err.reciterai_content_filtered = True
+            raise
+
+
 # ---------------------------------------------------------------------------
 # Phase 2: Core scoring function
 # ---------------------------------------------------------------------------
@@ -850,12 +888,10 @@ def score_one_publication(
         # --- Screening pass (Haiku) — returns integer topic IDs ---
         # The 68-topic block + scoring guidance is identical for every PMID, so
         # it rides in a cached system prefix; only the publication text varies.
-        raw_screening = bedrock.call_json(
-            model=HAIKU_MODEL,
-            messages=[{"role": "user", "content": make_screening_user(pub)}],
-            system=make_screening_system(taxonomy),
-            cache_system=True,
-        )
+        raw_screening, screening_fallback = _screen(bedrock, pub, taxonomy)
+        if screening_fallback:
+            result.fallback_model = screening_fallback
+            result.content_filtered = True
 
         # Parse screening result: map int IDs back to topic names
         screening_scores = {}
