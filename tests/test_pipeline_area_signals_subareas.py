@@ -21,10 +21,9 @@ from botocore.exceptions import ClientError
 import assign_subtopics as ast
 import score_publications as sp
 from pipeline_area_signals import drain, prompts, run as run_mod, signals, subareas
-from pipeline_enrichment import llm_call
 from prompts.subtopic_assignment import ASSIGNMENT_SYSTEM_PROMPT, BUILD_ASSIGNMENT_USER_MESSAGE
 from test_pipeline_area_signals_run import inp, make_table
-from utils.bedrock_client import BedrockClient, HAIKU_MODEL, THINKING_HEADROOM_BY_EFFORT
+from utils.bedrock_client import BedrockClient, HAIKU_MODEL, SONNET_MODEL, THINKING_HEADROOM_BY_EFFORT
 from utils.llm_cost import CostAccumulator
 from utils.taxonomy import load_taxonomy
 
@@ -394,37 +393,38 @@ def test_assign_writes_the_contract_fields(ctx):
     assert "- synopsis: Stored synopsis" in user
 
 
-def _filtered(topic):
-    return []
+class FilteredOn(FakeConverse):
+    """Content-filters subarea replies from the named models; others answer."""
+
+    def __init__(self, *models, **kw):
+        super().__init__(**kw)
+        self.filtered_models = set(models)
+
+    def converse(self, **kw):
+        out = super().converse(**kw)
+        if self.calls[-1][0] == "subarea" and kw["modelId"] in self.filtered_models:
+            return {"output": {"message": {"content": []}},
+                    "usage": {"inputTokens": 10, "outputTokens": 0},
+                    "stopReason": "content_filtered"}
+        return out
 
 
-def test_content_filtered_reply_falls_back_to_openai_and_is_metered(ctx, monkeypatch):
-    fake = FakeConverse(subarea_content=_filtered, stop_reason="content_filtered")
-    seen = []
-
-    def openai(system, user, _client, _max, err):
-        seen.append((system, user, err.stop_reason))
-        return llm_call.LLMCallResult(
-            text=json.dumps({"assignments": [{"subtopic_id": "t0_beta", "confidence": 0.8}]}),
-            input_tokens=900, output_tokens=40, model=llm_call.GPT5_MODEL)
-
-    monkeypatch.setattr(llm_call, "_openai_fallback", openai)
+def test_content_filtered_reply_is_retried_on_sonnet_with_the_same_prompt(ctx):
+    fake = FilteredOn(subareas.SUBAREA_MODEL,
+                      assignments={T0: [{"subtopic_id": "t0_beta", "confidence": 0.8}]})
     client = metered(fake)
     res = subareas.assign(signal_row(scores=[(T0, 0.8)]), title="t", client=client, ctx=ctx)
     assert res.errors == []
     assert res.item["topic_scores"][0]["primary_subtopic_id"] == "t0_beta"
     assert T0 in res.item["subarea_versions"]
-    # Same prompt as the blocked Bedrock call, and the spend is on the meter.
-    assert seen == [(fake.calls[0][2], fake.calls[0][3], "content_filtered")]
-    assert (llm_call.GPT5_MODEL, 900, 40) in client.usage
+    first, second = fake.calls
+    assert [c[4]["modelId"] for c in fake.calls] == [subareas.SUBAREA_MODEL, SONNET_MODEL]
+    assert first[2:4] == second[2:4]                       # same system and user prompt
+    assert {m for m, _i, _o in client.usage} == {subareas.SUBAREA_MODEL, SONNET_MODEL}
 
 
-def test_content_filtered_with_a_failed_fallback_is_a_failed_area(ctx, monkeypatch):
-    def boom(*a):
-        raise RuntimeError("fallback also failed")
-
-    monkeypatch.setattr(llm_call, "_openai_fallback", boom)
-    fake = FakeConverse(subarea_content=_filtered, stop_reason="content_filtered")
+def test_content_filtered_on_sonnet_too_is_a_failed_area(ctx):
+    fake = FilteredOn(subareas.SUBAREA_MODEL, SONNET_MODEL)
     res = subareas.assign(signal_row(scores=[(T0, 0.8)]), title="t", client=metered(fake), ctx=ctx)
     assert [t for t, _m in res.errors] == [T0]
     assert T0 not in res.item["subarea_versions"]

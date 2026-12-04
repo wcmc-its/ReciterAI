@@ -265,26 +265,30 @@ def test_mark_processing_complete_records_fallback_model(monkeypatch):
     assert kw.get("fallback_model") == "gpt-5.1"
 
 
-class _FakeBedrockScreenFiltersDenseOK:
-    """Bedrock that content-filters the Haiku screen but dense-scores fine."""
+class _FakeBedrockHaikuScreenFilters:
+    """Bedrock whose Haiku screen is content-filtered; Sonnet answers the screen
+    (system prompt given) and the dense pass (no system prompt)."""
 
-    def __init__(self):
+    def __init__(self, sonnet_screen_ok=True):
         self.calls = []
+        self.sonnet_screen_ok = sonnet_screen_ok
 
     def call_json(self, model, messages, **kwargs):
-        self.calls.append(model)
-        if model == sp.HAIKU_MODEL:
+        self.calls.append((model, kwargs.get("system"), messages[0]["content"]))
+        screening = "system" in kwargs
+        if screening and (model == sp.HAIKU_MODEL or not self.sonnet_screen_ok):
             raise BedrockEmptyContentError(stop_reason="content_filtered", model=model)
+        if screening:
+            return {"0": 0.85, "1": 0.1}
         return {"0": {"score": 0.9, "rationale": "r"}}
 
 
-def test_screening_content_filter_falls_back_to_openai(monkeypatch):
+def test_screening_content_filter_is_retried_on_sonnet(monkeypatch):
     monkeypatch.setattr(sp, "mark_processing", lambda *a, **k: None)
-    bedrock = _FakeBedrockScreenFiltersDenseOK()
-    completion = _make_openai_completion({"0": 0.85, "1": 0.1})
+    bedrock = _FakeBedrockHaikuScreenFilters()
+    openai_called = MagicMock(side_effect=AssertionError("OpenAI must not be called"))
 
-    with patch.object(sp, "get_openai_client", return_value=MagicMock()), \
-         patch.object(sp, "openai_call_with_retry", return_value=completion) as openai_mock:
+    with patch.object(sp, "openai_call_with_retry", openai_called):
         result = sp.score_one_publication(
             _make_pub(), bedrock, TAXONOMY,
             MagicMock(), "reciterai", INT_TO_ID, ID_TO_INT,
@@ -292,25 +296,20 @@ def test_screening_content_filter_falls_back_to_openai(monkeypatch):
 
     assert result.status == "complete"
     assert result.screening_scores == {"topic_a": 0.85, "topic_b": 0.1}
-    assert result.fallback_model == sp.OPENAI_FALLBACK_MODEL
     assert result.content_filtered is True
+    assert result.fallback_model is None            # that field is the dense OpenAI fallback
     assert result.dense_scores["topic_a"]["score"] == 0.9
-    # Same prompts as the blocked Haiku call.
-    kw = openai_mock.call_args.kwargs
-    assert kw["system_prompt"] == sp.make_screening_system(TAXONOMY)
-    assert kw["user_prompt"] == sp.make_screening_user(_make_pub())
+    haiku, sonnet = bedrock.calls[:2]
+    assert (haiku[0], sonnet[0]) == (sp.HAIKU_MODEL, SONNET_MODEL)
+    assert haiku[1:] == sonnet[1:]                  # same system and user prompt
 
 
-def test_screening_filter_with_failed_fallback_is_a_filtered_failure(monkeypatch):
+def test_screening_filtered_on_sonnet_too_is_a_filtered_failure(monkeypatch):
     monkeypatch.setattr(sp, "mark_processing", lambda *a, **k: None)
     monkeypatch.setattr(sp, "mark_processing_failed", lambda *a, **k: None)
-
-    with patch.object(sp, "get_openai_client", return_value=MagicMock()), \
-         patch.object(sp, "openai_call_with_retry", side_effect=RuntimeError("openai down")):
-        result = sp.score_one_publication(
-            _make_pub(), _FakeBedrockScreenFiltersDenseOK(), TAXONOMY,
-            MagicMock(), "reciterai", INT_TO_ID, ID_TO_INT,
-        )
-
+    result = sp.score_one_publication(
+        _make_pub(), _FakeBedrockHaikuScreenFilters(sonnet_screen_ok=False), TAXONOMY,
+        MagicMock(), "reciterai", INT_TO_ID, ID_TO_INT,
+    )
     assert result.status == "failed"
     assert result.content_filtered is True
