@@ -50,7 +50,7 @@ from typing import Optional
 
 import assign_subtopics as ast
 from pipeline_area_signals import prompts
-from pipeline_enrichment import llm_call
+from utils.bedrock_client import SONNET_MODEL
 
 log = logging.getLogger(__name__)
 
@@ -90,6 +90,10 @@ SUBTOPIC_FIELDS = ("primary_subtopic_id", "subtopic_ids", "subtopic_confidences"
 SUBAREA_MODEL = "us.anthropic.claude-haiku-5-5"
 SUBAREA_TEMPERATURE = None
 SUBAREA_REQUEST_FIELDS = {"thinking": {"type": "disabled"}}
+# Bedrock stopReasons that mean the safety filter blocked the reply, and the
+# model the same prompt is retried on once when that happens.
+CONTENT_FILTER_STOP_REASONS = frozenset({"content_filtered", "guardrail_intervened"})
+FILTER_FALLBACK_MODEL = SONNET_MODEL
 
 _APPROVED = ("approved", "auto_approved")
 
@@ -218,28 +222,13 @@ def _strip(entry: dict) -> None:
         entry.pop(f, None)
 
 
-def _openai_assign(system_prompt: str, activity: dict, h: Hierarchy, filtered, client) -> list:
-    """The same prompt on the OpenAI fallback, for a reply Bedrock's safety
-    filter blocked: a block repeats on every retry of the same text, so without
-    this the area never gets a subarea. The fallback never reaches the Bedrock
-    meter, so its tokens are added to ``client.usage`` here."""
-    reply = llm_call._openai_fallback(
-        system_prompt,
-        ast.BUILD_ASSIGNMENT_USER_MESSAGE(activity=activity, topic_meta=h.topic_meta,
-                                          subtopic_defs=h.subtopic_defs),
-        None, 4096, filtered)
-    client.usage.append((reply.model, reply.input_tokens, reply.output_tokens))
-    return llm_call.parse_json_lenient(reply.text).get("assignments") or []
-
-
 def assign(item: dict, *, title: str, client, ctx: SubareaContext,
            topics: Optional[list] = None) -> AssignResult:
     """Classify ``item`` (an AREASIGNAL row) into subareas; returns a new item.
 
     ``topics`` limits the calls (default: every assignable topic, as for a
     freshly scored row); other assignable topics keep what they have. A failed
-    reply blocked by Bedrock's content filter is retried once on the OpenAI
-    fallback. A failed call drops that topic's version, so it stays stale and is retried, and
+    reply blocked by Bedrock's content filter is retried once on Sonnet. A failed call drops that topic's version, so it stays stale and is retried, and
     strips its fields unless they came from the current draft; the error is
     returned, never raised. Calls go through ``client``
     (the run's ``MeteredBedrockClient``), which meters them.
@@ -261,19 +250,24 @@ def assign(item: dict, *, title: str, client, ctx: SubareaContext,
             continue
         h = ctx.hierarchies[topic_id]
         result.calls += 1
-        system_prompt = prompts.subarea_system_prompt(kind)
+        call = dict(client=client, activity=activity, topic_meta=h.topic_meta,
+                    subtopic_defs=h.subtopic_defs,
+                    system_prompt=prompts.subarea_system_prompt(kind))
         try:
             try:
                 raw, _usage = ast.classify_activity(
-                    client=client, activity=activity, topic_meta=h.topic_meta,
-                    subtopic_defs=h.subtopic_defs, system_prompt=system_prompt,
-                    model=SUBAREA_MODEL, temperature=SUBAREA_TEMPERATURE,
-                    additional_model_request_fields=SUBAREA_REQUEST_FIELDS,
-                )
+                    **call, model=SUBAREA_MODEL, temperature=SUBAREA_TEMPERATURE,
+                    additional_model_request_fields=SUBAREA_REQUEST_FIELDS)
             except ast.ClassifierNoTextError as filtered:
-                if filtered.stop_reason not in llm_call.CONTENT_FILTER_STOP_REASONS:
+                if filtered.stop_reason not in CONTENT_FILTER_STOP_REASONS:
                     raise
-                raw = _openai_assign(system_prompt, activity, h, filtered, client)
+                # A filter block repeats on every retry of the same text, so the
+                # area would never get a subarea. Sonnet passed every
+                # Haiku-filtered call it was tried on (2026-12-04: 53 of 53).
+                log.info("subareas: %s %s content-filtered on %s; retrying on %s",
+                         activity["pmid"], topic_id, SUBAREA_MODEL, FILTER_FALLBACK_MODEL)
+                raw, _usage = ast.classify_activity(
+                    **call, model=FILTER_FALLBACK_MODEL, temperature=None)
         except Exception as exc:  # noqa: BLE001 - one area never aborts the item
             log.warning("subareas: %s %s failed: %s", activity["pmid"], topic_id, exc)
             result.errors.append((topic_id, f"{type(exc).__name__}: {exc}"))
