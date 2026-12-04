@@ -573,7 +573,9 @@ def classify_activity(
     usage = raw.get("usage", {}) or {}
 
     cleaned = _strip_json_fences(text)
-    parsed = json.loads(cleaned)
+    # raw_decode: the first JSON object, ignoring commentary after it (Sonnet
+    # appends some on the content-filter retry).
+    parsed, _end = json.JSONDecoder().raw_decode(cleaned)
     return parsed.get("assignments", []) or [], usage
 
 

@@ -241,6 +241,14 @@ def test_reply_with_reasoning_before_text_parses(ctx):
     assert res.item["topic_scores"][0]["primary_subtopic_id"] == "t0_beta"
 
 
+def test_reply_with_text_after_the_json_parses(ctx):
+    body = json.dumps({"assignments": [{"subtopic_id": "t0_beta", "confidence": 0.8}]})
+    fake = FakeConverse(subarea_content=lambda topic: [{"text": body + "\n\nNote: best fit."}])
+    res = subareas.assign(signal_row(scores=[(T0, 0.8)]), title="t", client=metered(fake), ctx=ctx)
+    assert res.errors == []
+    assert res.item["topic_scores"][0]["primary_subtopic_id"] == "t0_beta"
+
+
 def test_reasoning_only_reply_is_a_failed_area(ctx):
     fake = FakeConverse(subarea_content=lambda topic: [_reasoning_block()])
     with pytest.raises(ValueError, match="no text block"):
