@@ -165,7 +165,11 @@ def test_task_def_default_command_runs_daily_enrichment(task_def):
     """Scheduled invocations use this default; backfill/rescore override
     it via containerOverrides[].command."""
     cmd = task_def["containerDefinitions"][0]["command"]
-    assert cmd == ["python", "-m", "scripts.run_daily_enrichment"]
+    # The enrichment job runs first and its exit code is the task's; the T0
+    # substage labeller rides behind it (tests/test_t0_substage.py).
+    assert cmd[:2] == ["sh", "-c"]
+    assert cmd[2].startswith("python -m scripts.run_daily_enrichment; rc=$?;")
+    assert cmd[2].endswith("exit $rc")
 
 
 def test_task_def_secrets_cover_four_expected_env_vars(task_def):

@@ -51,6 +51,10 @@ MIN_ABSTRACT_CHARS = 50
 
 STAGE_ATTRS = ("translational_stage", "translational_stage_confidence",
                "translational_stage_source", "stage_prompt_version")
+# Written by scripts/t0_substage.py. They describe the text, so they ride
+# along on a re-score like the stage does. INTERNAL ONLY downstream.
+SUBSTAGE_ATTRS = ("in_vivo", "therapeutic_intervention", "substage_confidence",
+                  "substage_prompt_version")
 
 # One publication-prompt synopsis call: measured about $0.003 (the 2026-11-16
 # pilot and the wide backfill), rounded up. Measured spend replaces it on the
@@ -88,6 +92,9 @@ def carry_over(existing: Optional[dict], item: dict) -> bool:
         if attr in existing:
             item[attr] = existing[attr]
             copied = True
+    for attr in SUBSTAGE_ATTRS:
+        if attr in existing:
+            item[attr] = existing[attr]
     return copied
 
 
