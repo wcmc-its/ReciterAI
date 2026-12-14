@@ -25,7 +25,7 @@ from pipeline_enrichment.daily_job import (
 from pipeline_enrichment.cost_guard import estimate_run_cost
 from pipeline_enrichment.watermark import Watermark
 from utils.bedrock_client import SONNET_MODEL
-from utils.openai_client import GPT5_MODEL
+from pipeline_enrichment.llm_call import CONTENT_FILTERED
 
 
 # Defensive default: ensure tests never fire real Teams alerts even if a
@@ -609,32 +609,16 @@ def test_failed_run_does_not_double_post_info_alongside_error(
     assert "ERROR" in severities
 
 
-def test_info_heartbeat_counts_content_filter_retries(
-    fake_engine, fake_watermark, fake_writer
-):
-    """When the synopsis stage falls back to gpt-5.1 (content-filter), the
-    heartbeat surfaces the retry count so operators can spot fallback
-    frequency trends without scraping logs."""
-    delta = _delta_rows([1, 2])
-
-    def syn_fallback_on_2(*, pmid, **kwargs):
-        # PMID 2 hit the content filter on Bedrock and resolved via
-        # OpenAI gpt-5.1 — the outcome carries model=GPT5_MODEL.
-        return FakeSynopsisResult(
-            pmid=pmid, synopsis=f"syn-{pmid}",
-            model=GPT5_MODEL if pmid == "2" else SONNET_MODEL,
-        )
-
-    alert_mock = MagicMock()
-    with patch.object(daily_job, "fetch_new_publications", return_value=delta):
-        run_daily_enrichment(
-            engine=fake_engine,
-            generate_synopsis=syn_fallback_on_2,
-            score_impact=_ok_impact,
-            alert_fn=alert_mock,
-        )
-    info_call = next(c for c in alert_mock.call_args_list if c.args[0] == "INFO")
-    assert info_call.kwargs["context"]["content_filter_retries"] == 1
+def test_content_filter_count_is_the_filtered_calls():
+    """The heartbeat's content-filter count is the synopsis and impact calls
+    Bedrock content-filtered: those got no label and carry that error."""
+    outcomes = [
+        PmidOutcome(pmid="1", synopsis_ok=True, impact_ok=True),
+        PmidOutcome(pmid="2", synopsis_error=CONTENT_FILTERED, impact_error=CONTENT_FILTERED),
+        PmidOutcome(pmid="3", synopsis_ok=True, impact_error=CONTENT_FILTERED),
+        PmidOutcome(pmid="4", synopsis_error="json decode"),
+    ]
+    assert daily_job._count_content_filter_retries(outcomes) == 3
 
 
 def test_default_alert_fn_is_alerting_module_function():

@@ -12,16 +12,12 @@ Item shape — locked in `~/Dropbox/Projects/ReciterAI - Planning/
     pmid            string
     impact_score    int 0–100
     justification   string  — bounded by IMPACT_SCHEMA.justification.maxLength
-    model           string  — model actually used for the impact call (the
-                              Bedrock Sonnet model ID on the happy path, or
-                              `gpt-5.1` when the content-filter fallback fired)
+    model           string  — Bedrock model ID used for the impact call
     synopsis        string  — bounded by SYNOPSIS_SCHEMA.synopsis.maxLength
     synopsis_model  string  — model actually used for the synopsis call
     translational_stage             string, optional — T0 | T1 | T2 | T3-4 | NA,
                                     from the synopsis call; absent when unclassified
     translational_stage_confidence  string, optional — high | medium | low
-                              (same rule as `model` — Sonnet primary, gpt-5.1
-                              fallback)
     enriched_at     string  — ISO 8601 (UTC, "Z"); single timestamp for
                               both attributes since they're computed within
                               seconds of each other in the same per-pmid

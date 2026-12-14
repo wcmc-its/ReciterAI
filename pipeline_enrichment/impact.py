@@ -2,8 +2,7 @@
 
 Ported from POC `core/impact.py` + `core/impact_scoring_legacy.py`
 (publications path only). Scores impact on AWS Bedrock Claude Sonnet
-4.6 with a one-shot OpenAI gpt-5.1 content-filter fallback (see
-`pipeline_enrichment.llm_call`). Uses the v2 prompt by default.
+4.6 (see `pipeline_enrichment.llm_call`). Uses the v2 prompt by default.
 
 Inputs: a `pub_data` dict containing the bibliometric columns produced
 by the upstream MariaDB query — `articleTitle`, `journalTitleVerbose`,
@@ -51,9 +50,9 @@ JUSTIF_MAX_WORDS = 10
 class ImpactResult:
     """One impact scoring outcome.
 
-    `impact_score` is None on failure; `error` carries the cause.
-    `model` is the model actually used — Bedrock Sonnet 4.6, or `gpt-5.1`
-    when the content-filter fallback fired. `prompt_version` records which
+    `impact_score` is None on failure; `error` carries the cause
+    (`llm_call.CONTENT_FILTERED` when Bedrock content-filtered the call).
+    `model` is the Bedrock model used. `prompt_version` records which
     version of the impact *prompt* was used (the prompt text, not the
     model), so a future evaluation can stratify scores by prompt revision.
     `input_tokens` / `output_tokens` feed `CostAccumulator.record`.
@@ -84,8 +83,7 @@ def score_impact(
             are passed through `build_impact_user_content`; missing
             optionals are omitted from the prompt.
         client: Bedrock client; defaults to the shared lazy singleton in
-            `pipeline_enrichment.llm_call`. The OpenAI content-filter
-            fallback's client is managed inside that module.
+            `pipeline_enrichment.llm_call`.
         model: Bedrock model ID (default SONNET_MODEL).
         prompt_version: impact prompt version ("v1" or "v2"). Defaults
             to the current default ("v2" as of 2025-12-28).
@@ -100,8 +98,7 @@ def score_impact(
 
     Returns:
         ImpactResult with score 0–100 + justification on success, and
-        `.model` set to the model actually used (Sonnet, or `gpt-5.1`
-        when the content-filter fallback fired).
+        `.model` set to the Bedrock model used.
     """
     pmid = str(pub_data.get("pmid", "?"))
     system_prompt = get_impact_system_prompt(prompt_version)

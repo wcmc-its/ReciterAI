@@ -11,7 +11,7 @@ to keep almost every decision bit-stable):
      prior snapshot — cheap, fully deterministic, resolves the large majority.
   2. **Label-embedding cosine** (`pipeline_tools.embeddings`) — only the Stage-1
      ambiguous band; embeds the LABEL (Stage 1 already adjudicated the PMID corpus).
-  3. **LLM arbiter** (`call_with_fallback`, Bedrock Sonnet → OpenAI fallback) — only
+  3. **LLM arbiter** (`call_with_fallback`, Bedrock Sonnet) — only
      the residual tail; verdicts cached on a STABLE content hash (never an id / slug /
      run_id / mint order), so reruns reproduce.
 
@@ -171,7 +171,7 @@ def load_id_store_snapshot(table: Any) -> dict[str, dict]:
 
 
 def _default_arbiter(*, new_label, new_seed_pmids, candidates, topic_id) -> dict:
-    """Default Stage-3 arbiter: Bedrock Sonnet (→ OpenAI fallback) + lenient parse."""
+    """Default Stage-3 arbiter: Bedrock Sonnet + lenient parse."""
     from pipeline_enrichment.llm_call import call_with_fallback, parse_json_lenient
 
     result = call_with_fallback(

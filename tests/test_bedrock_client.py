@@ -214,7 +214,8 @@ def test_call_with_usage_returns_text_and_token_counts():
 
 def test_call_with_usage_raises_structured_error_on_content_filter():
     """An empty content block raises BedrockEmptyContentError carrying the
-    stopReason, so the enrichment helper can branch to the OpenAI fallback."""
+    stopReason, so the enrichment helper can tell a content filter from a
+    transient miss."""
     client = BedrockClient()
     with patch.object(client, "_call_with_retry",
                        return_value=_content_filtered_response()):
