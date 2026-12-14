@@ -1,29 +1,24 @@
 """Unit tests for synopsis generation on the Bedrock path (#37 / #50).
 
 `generate_synopsis` now runs on AWS Bedrock Sonnet 4.6 via
-`pipeline_enrichment.llm_call`, with an OpenAI gpt-5.1 content-filter
-fallback. These tests inject a fake Bedrock client and exercise:
+`pipeline_enrichment.llm_call`. These tests inject a fake Bedrock client and exercise:
 - a within-limit first attempt → returned cleanly;
 - an overrun → reinforcement retry; the loop is the initial call + 2 retries;
 - every attempt overruns → returned with an error flag, the model's actual
   output preserved (NEVER truncated — #50 / feedback_no_arbitrary_truncation);
 - empty / unparseable returns;
-- the content-filter fallback to gpt-5.1.
+- a content-filter block → no synopsis, reported as "content_filtered".
 """
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
-from unittest.mock import patch
-
-from pipeline_enrichment import llm_call as llm_call_mod
+from pipeline_enrichment.llm_call import CONTENT_FILTERED
 from pipeline_enrichment.synopsis import (
     SYNOPSIS_MAX_ATTEMPTS,
     SYNOPSIS_MAX_CHARS,
     generate_synopsis,
 )
 from utils.bedrock_client import BedrockCallResult, BedrockEmptyContentError, SONNET_MODEL
-from utils.openai_client import GPT5_MODEL
 
 
 class _FakeBedrock:
@@ -51,13 +46,6 @@ def _bedrock_synopsis(text: str, *, input_tokens=100,
         text=json.dumps({"synopsis": text, **(extra or {})}),
         input_tokens=input_tokens, output_tokens=output_tokens,
         stop_reason="end_turn",
-    )
-
-
-def _openai_completion(content: str, *, prompt_tokens=150, completion_tokens=30):
-    return SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
-        usage=SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens),
     )
 
 
@@ -170,25 +158,18 @@ def test_synopsis_exactly_at_limit_is_accepted():
     assert result.error is None
 
 
-def test_synopsis_content_filter_falls_back_to_openai():
-    """A Bedrock content-filter block recovers via the OpenAI fallback; the
-    result records gpt-5.1 as the model actually used."""
-    syn = "Sonnet was filtered; this synopsis came from the gpt-5.1 fallback"
-    assert len(syn) <= SYNOPSIS_MAX_CHARS
-
+def test_synopsis_content_filter_gets_no_synopsis():
+    """A Bedrock content-filter block is not retried and has no other vendor:
+    the result carries no synopsis and the "content_filtered" error."""
     fake = _FakeBedrock([
         BedrockEmptyContentError(stop_reason="content_filtered", model=SONNET_MODEL),
     ])
-    with patch.object(llm_call_mod, "get_default_openai_client", return_value=object()), \
-         patch.object(llm_call_mod, "openai_call_with_retry",
-                      return_value=_openai_completion(json.dumps({"synopsis": syn}))):
-        result = generate_synopsis(pmid="9", title="T", abstract="A", client=fake)
+    result = generate_synopsis(pmid="9", title="T", abstract="A", client=fake)
 
-    assert result.synopsis == syn
-    assert result.error is None
-    assert result.model == GPT5_MODEL
-    assert result.input_tokens == 150
-    assert result.output_tokens == 30
+    assert fake.call_count == 1
+    assert result.synopsis is None
+    assert result.error == CONTENT_FILTERED
+    assert result.model == SONNET_MODEL
 
 
 def test_synopsis_non_filter_empty_retries_bedrock_then_succeeds():
@@ -203,54 +184,6 @@ def test_synopsis_non_filter_empty_retries_bedrock_then_succeeds():
 
     assert fake.call_count == 2
     assert result.synopsis == syn
-    assert result.error is None
-    assert result.model == SONNET_MODEL
-
-
-def test_synopsis_content_filter_mid_loop_after_overrun_accumulates_tokens():
-    """Attempt 1 overruns on Sonnet; attempt 2 content-filters and recovers
-    via the gpt-5.1 fallback. Tokens accumulate across both models, and the
-    result records the model that produced the synopsis that was kept."""
-    kept = "Recovered via the gpt-5.1 fallback on the loop's second attempt"
-    assert len(kept) <= SYNOPSIS_MAX_CHARS
-
-    fake = _FakeBedrock([
-        _bedrock_synopsis("x" * 130),  # attempt 1 — Sonnet, overruns
-        BedrockEmptyContentError(stop_reason="content_filtered", model=SONNET_MODEL),
-    ])
-    with patch.object(llm_call_mod, "get_default_openai_client", return_value=object()), \
-         patch.object(llm_call_mod, "openai_call_with_retry",
-                      return_value=_openai_completion(json.dumps({"synopsis": kept}))):
-        result = generate_synopsis(pmid="11", title="T", abstract="A", client=fake)
-
-    assert fake.call_count == 2
-    assert result.synopsis == kept
-    assert result.error is None
-    assert result.model == GPT5_MODEL  # the model that produced the kept synopsis
-    # Sonnet attempt-1 tokens (100/20) + gpt-5.1 fallback tokens (150/30).
-    assert result.input_tokens == 250
-    assert result.output_tokens == 50
-
-
-def test_synopsis_overrunning_fallback_re_enters_length_loop():
-    """A gpt-5.1 fallback whose own output overruns the limit re-enters the
-    reinforcement loop; the next attempt goes back to Bedrock (the fallback
-    is one-shot per call_with_fallback invocation)."""
-    kept = "Second attempt came back from Bedrock within the limit cleanly"
-    assert len(kept) <= SYNOPSIS_MAX_CHARS
-
-    fake = _FakeBedrock([
-        BedrockEmptyContentError(stop_reason="content_filtered", model=SONNET_MODEL),
-        _bedrock_synopsis(kept),  # attempt 2 — Bedrock, within limit
-    ])
-    with patch.object(llm_call_mod, "get_default_openai_client", return_value=object()), \
-         patch.object(llm_call_mod, "openai_call_with_retry",
-                      return_value=_openai_completion(json.dumps({"synopsis": "x" * 130}))) as mock_openai:
-        result = generate_synopsis(pmid="12", title="T", abstract="A", client=fake)
-
-    assert fake.call_count == 2
-    assert mock_openai.call_count == 1  # fallback fired only on attempt 1
-    assert result.synopsis == kept
     assert result.error is None
     assert result.model == SONNET_MODEL
 

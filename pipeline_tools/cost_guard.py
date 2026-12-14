@@ -50,13 +50,9 @@ from utils.llm_cost import CostAccumulator, cost_for
 #
 #     cost_for(HAIKU, 1300, 350) = 1300·1.00/1e6 + 350·5.00/1e6 ≈ $0.00305
 #
-# Rounded up to $0.006/PMID — a ~2× headroom that carries two real lanes,
-# the same way the enrichment guard rounds its measured Sonnet rate up for
-# headroom:
-#   - the Bedrock single-retry on a transient empty return, and
-#   - the gpt-5.1 content-filter fallback (Bedrock reproducibly filters WCM
-#     biomedical animal-model abstracts; a filtered paper pays a Haiku input
-#     cost PLUS a full gpt-5.1 call, which is pricier per paper).
+# Rounded up to $0.006/PMID — a ~2× headroom that carries the Bedrock
+# single-retry on a transient empty return, the same way the enrichment guard
+# rounds its measured Sonnet rate up for headroom.
 #
 # RECALIBRATE this against the --limit probe's measured CostAccumulator before
 # the full ≈8,146-paper fan-out — same cheap-probe-first discipline as the seed.

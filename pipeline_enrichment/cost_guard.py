@@ -11,14 +11,9 @@ Measured (Bedrock spike, 2026-05-19, n=15 PMIDs / 30 calls):
     Sonnet 4.6 synopsis + impact, plain Converse).
 
 Default per-paper here is set to $0.018 — a conservative round-up of the
-measured Sonnet rate that carries headroom for two real-world lanes:
-- The synopsis 3-attempt and impact length-retry loops (#37 D4), which
-  can spend Sonnet input tokens more than once per paper.
-- The Bedrock→OpenAI gpt-5.1 content-filter fallback (#37 D3): a
-  filtered paper pays a Sonnet input-token cost plus a full gpt-5.1
-  call. With Sonnet 4.6 reproducibly content-filtering WCM biomedical
-  animal-model abstracts, the fallback lane is the baseline, not an
-  edge case.
+measured Sonnet rate that carries headroom for the synopsis 3-attempt and
+impact length-retry loops (#37 D4), which can spend Sonnet input tokens
+more than once per paper.
 
 At the $30 default threshold this trips at ~1,667 papers — well above
 any plausible daily delta (5–15 PMIDs) and any plausible PTO catch-up.

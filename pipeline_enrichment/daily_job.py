@@ -68,6 +68,7 @@ from pipeline_enrichment import alerting, cost_guard, ddb_writer, mariadb_writer
 from pipeline_enrichment import quarantine, spend_tracker
 from pipeline_enrichment import watermark as wm
 from pipeline_enrichment.impact import score_impact as _default_score_impact
+from pipeline_enrichment.llm_call import CONTENT_FILTERED
 from pipeline_enrichment.synopsis import generate_synopsis as _default_generate_synopsis
 from utils import stage_records
 from utils.bedrock_client import BedrockClient
@@ -79,7 +80,6 @@ from utils.dynamodb_helpers import (
 from utils.env_check import load_thresholds
 from utils.iso_clock import now_iso
 from utils.llm_cost import CostAccumulator
-from utils.openai_client import GPT5_MODEL
 from utils.sql_queries import (
     fetch_new_publications,
     fetch_publications_for_enrichment,
@@ -706,9 +706,7 @@ def _process_one_pmid(
     Cost is recorded against the accumulator after each LLM call (success
     OR failure — error-path results carry input_tokens=0 / output_tokens=0
     so they contribute nothing). Recording keys on each result's `.model`
-    — the model actually used: `us.anthropic.claude-sonnet-5-5` on the
-    Bedrock happy path, or `gpt-5.1` when the content-filter fallback
-    fired. Both are `config/llm_prices.yaml` keys, and the same string is
+    — the Bedrock model used, a `config/llm_prices.yaml` key. The same string is
     persisted to the MariaDB `model` column and the DDB IMPACT# item, so
     cost attribution and the recorded model are one value.
     """
@@ -1179,16 +1177,16 @@ def run_backstop(
 
 
 def _count_content_filter_retries(outcomes: list[PmidOutcome]) -> int:
-    """How many synopsis+impact calls hit the OpenAI content-filter fallback.
+    """How many synopsis+impact calls Bedrock content-filtered.
 
-    Counts model attribution on the outcome objects: a fallback fire is
-    recorded as ``model == GPT5_MODEL`` on the per-pmid result. One outcome
-    can contribute 0, 1, or 2 (synopsis + impact each fall back independently).
+    A filtered call is not retried anywhere else: it gets no synopsis or
+    score, and its error is ``CONTENT_FILTERED``. One outcome can contribute
+    0, 1, or 2 (synopsis + impact are filtered independently).
     """
     return sum(
-        1 for o in outcomes if o.synopsis_model == GPT5_MODEL
+        1 for o in outcomes if o.synopsis_error == CONTENT_FILTERED
     ) + sum(
-        1 for o in outcomes if o.impact_model == GPT5_MODEL
+        1 for o in outcomes if o.impact_error == CONTENT_FILTERED
     )
 
 

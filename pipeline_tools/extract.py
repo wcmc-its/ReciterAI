@@ -22,8 +22,7 @@ The LLM call is behind an injected ``call_llm(system, user) -> LLMCallResult``
 seam (text + measured token usage + the model actually used), so the harness
 unit-tests with a stub and never touches AWS/OpenAI. The live seam
 (``make_extractor_call_llm``) is ``pipeline_enrichment.llm_call.call_with_fallback``
-pinned to Haiku — Bedrock Haiku primary, OpenAI gpt-5.x content-filter fallback,
-the cross-model fallback of record (the operator has no Anthropic Console key).
+pinned to Haiku. A content-filtered PMID raises and gets no mentions.
 """
 
 from __future__ import annotations
@@ -288,19 +287,18 @@ def _telemetry(result: ExtractionResult, ceiling: CostCeiling) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Live seam — Bedrock Haiku primary, OpenAI gpt-5.x content-filter fallback.
+# Live seam — Bedrock Haiku.
 # Not exercised by unit tests (spends tokens); covered by the --limit probe.
 # ---------------------------------------------------------------------------
 
 
 def make_extractor_call_llm(*, max_tokens: int = 2048) -> CallLLM:
-    """Build the production ``call_llm`` seam: Haiku extraction + OpenAI fallback.
+    """Build the production ``call_llm`` seam: Haiku extraction.
 
     Reuses ``pipeline_enrichment.llm_call.call_with_fallback`` (the same seam the
     enrichment workers use) pinned to ``HAIKU_MODEL`` — the cheap per-PMID model
-    for extraction — so the Bedrock→gpt-5.x content-filter fallback and the
-    measured token usage come for free and stay consistent with the rest of the
-    pipeline's cost attribution.
+    for extraction — so the measured token usage comes for free and stays
+    consistent with the rest of the pipeline's cost attribution.
     """
     from pipeline_enrichment.llm_call import call_with_fallback
     from utils.bedrock_client import HAIKU_MODEL

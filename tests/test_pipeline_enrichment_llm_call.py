@@ -1,26 +1,25 @@
-"""Tests for pipeline_enrichment.llm_call — the shared Bedrock + OpenAI
-content-filter fallback call path for the daily-enrichment workers.
+"""Tests for pipeline_enrichment.llm_call — the shared Bedrock call path
+for the daily-enrichment workers.
 
-Covers: lenient JSON parsing, the Bedrock happy path, the OpenAI fallback
-on a content-filter block, and the single Bedrock retry on a
-non-content-filter empty return.
+Covers: lenient JSON parsing, the Bedrock happy path, the no-label outcome
+on a content-filter block (no other vendor), and the single Bedrock retry
+on a non-content-filter empty return.
 """
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from pipeline_enrichment import llm_call as llm_call_mod
 from pipeline_enrichment.llm_call import (
+    CONTENT_FILTERED,
     LLMCallResult,
     call_with_fallback,
     parse_json_lenient,
 )
 from utils.bedrock_client import BedrockCallResult, BedrockEmptyContentError, SONNET_MODEL
-from utils.openai_client import GPT5_MODEL
 
 
 class _FakeBedrock:
@@ -46,14 +45,6 @@ def _bedrock_result(text="{}", *, input_tokens=120, output_tokens=15,
     return BedrockCallResult(
         text=text, input_tokens=input_tokens,
         output_tokens=output_tokens, stop_reason=stop_reason,
-    )
-
-
-def _openai_completion(content='{"synopsis": "from openai"}', *,
-                       prompt_tokens=200, completion_tokens=25):
-    return SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
-        usage=SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens),
     )
 
 
@@ -122,75 +113,25 @@ def test_call_with_fallback_bedrock_happy_path():
     assert fake.calls[0]["max_tokens"] == 512
 
 
-# --- call_with_fallback: content-filter → OpenAI fallback -------------------
+# --- call_with_fallback: content-filter → no label, no other vendor ---------
 
 
-def test_call_with_fallback_content_filter_falls_back_to_openai():
+@pytest.mark.parametrize("stop_reason", ["content_filtered", "guardrail_intervened"])
+def test_call_with_fallback_content_filter_is_no_label_without_openai(stop_reason):
     fake = _FakeBedrock([
-        BedrockEmptyContentError(stop_reason="content_filtered", model=SONNET_MODEL),
+        BedrockEmptyContentError(stop_reason=stop_reason, model=SONNET_MODEL),
     ])
-    with patch.object(llm_call_mod, "openai_call_with_retry",
-                      return_value=_openai_completion()) as mock_openai:
-        result = call_with_fallback(
-            system_prompt="SYS", user_prompt="USER",
-            bedrock_client=fake, openai_client=object(),
-        )
-
-    assert result.model == GPT5_MODEL
-    assert result.text == '{"synopsis": "from openai"}'
-    assert result.input_tokens == 200
-    assert result.output_tokens == 25
-    # The OpenAI fallback got the same system + user prompt, on gpt-5.1.
-    kwargs = mock_openai.call_args.kwargs
-    assert kwargs["system_prompt"] == "SYS"
-    assert kwargs["user_prompt"] == "USER"
-    assert kwargs["model"] == GPT5_MODEL
-
-
-def test_call_with_fallback_guardrail_intervened_also_falls_back():
-    fake = _FakeBedrock([
-        BedrockEmptyContentError(stop_reason="guardrail_intervened", model=SONNET_MODEL),
-    ])
-    with patch.object(llm_call_mod, "openai_call_with_retry",
-                      return_value=_openai_completion()):
-        result = call_with_fallback(
-            system_prompt="SYS", user_prompt="USER",
-            bedrock_client=fake, openai_client=object(),
-        )
-
-    assert result.model == GPT5_MODEL
-
-
-def test_call_with_fallback_lazy_defaults_openai_client():
-    """openai_client=None lazily resolves the default client only when the
-    fallback actually fires (it needs OPENAI_API_KEY)."""
-    fake = _FakeBedrock([
-        BedrockEmptyContentError(stop_reason="content_filtered", model=SONNET_MODEL),
-    ])
-    with patch.object(llm_call_mod, "get_default_openai_client",
-                      return_value=object()) as mock_default, \
-         patch.object(llm_call_mod, "openai_call_with_retry",
-                      return_value=_openai_completion()):
-        call_with_fallback(system_prompt="SYS", user_prompt="USER", bedrock_client=fake)
-
-    mock_default.assert_called_once()
-
-
-def test_call_with_fallback_raises_when_openai_fallback_also_fails():
-    fake = _FakeBedrock([
-        BedrockEmptyContentError(stop_reason="content_filtered", model=SONNET_MODEL),
-    ])
-    with patch.object(llm_call_mod, "openai_call_with_retry",
-                      side_effect=RuntimeError("openai down")):
+    with patch("utils.openai_client.call_with_retry") as openai_call, \
+         patch("utils.openai_client.get_default_client") as openai_client:
         with pytest.raises(RuntimeError) as exc_info:
-            call_with_fallback(
-                system_prompt="SYS", user_prompt="USER",
-                bedrock_client=fake, openai_client=object(),
-            )
+            call_with_fallback(system_prompt="SYS", user_prompt="USER", bedrock_client=fake)
 
-    msg = str(exc_info.value)
-    assert "content_filtered" in msg
-    assert "openai down" in msg
+    assert str(exc_info.value) == CONTENT_FILTERED
+    assert exc_info.value.__cause__.stop_reason == stop_reason
+    assert len(fake.calls) == 1  # a filtered call is not retried
+    openai_call.assert_not_called()
+    openai_client.assert_not_called()
+    assert "openai" not in open(llm_call_mod.__file__).read().lower()
 
 
 # --- call_with_fallback: non-content-filter empty → one Bedrock retry -------
@@ -217,24 +158,3 @@ def test_call_with_fallback_raises_when_retry_also_empty():
     ])
     with pytest.raises(BedrockEmptyContentError):
         call_with_fallback(system_prompt="SYS", user_prompt="USER", bedrock_client=fake)
-
-
-def test_call_with_fallback_non_filter_empty_does_not_call_openai():
-    """A non-content-filter empty must retry Bedrock, NOT the OpenAI fallback."""
-    fake = _FakeBedrock([
-        BedrockEmptyContentError(stop_reason="end_turn", model=SONNET_MODEL),
-        _bedrock_result('{"ok": 1}'),
-    ])
-    with patch.object(llm_call_mod, "openai_call_with_retry") as mock_openai:
-        call_with_fallback(system_prompt="SYS", user_prompt="USER", bedrock_client=fake)
-
-    mock_openai.assert_not_called()
-
-
-# --- default client ----------------------------------------------------------
-
-
-def test_get_default_bedrock_client_is_cached():
-    a = llm_call_mod.get_default_bedrock_client()
-    b = llm_call_mod.get_default_bedrock_client()
-    assert a is b

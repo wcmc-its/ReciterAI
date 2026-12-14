@@ -1,12 +1,11 @@
 """Synopsis generation — per-PMID worker.
 
-Generates a short publication synopsis (≤120 chars accepted) on AWS Bedrock Claude Sonnet,
-with a one-shot OpenAI gpt-5.1 content-filter fallback (see
-`pipeline_enrichment.llm_call`). Ported from POC `core/synopsis.py`.
+Generates a short publication synopsis (≤120 chars accepted) on AWS Bedrock Claude Sonnet
+(see `pipeline_enrichment.llm_call`). Ported from POC `core/synopsis.py`.
 
 Inputs: (pmid, title, journal, year, abstract)
 Output: SynopsisResult — synopsis string + token usage for cost
-attribution + the model actually used (Sonnet, or gpt-5.1 on a fallback).
+attribution + the model used.
 
 Length enforcement: Bedrock Converse has no strict-JSON `maxLength`, so the
 ≤120-char rule is enforced solely by the Python reinforcement-retry loop
@@ -52,9 +51,9 @@ SYNOPSIS_MAX_ATTEMPTS = 2
 class SynopsisResult:
     """One synopsis generation outcome.
 
-    `synopsis` is None when the call failed; `error` holds the message.
-    `model` is the model actually used — Bedrock Sonnet 4.6, or `gpt-5.1`
-    when the content-filter fallback fired. `input_tokens` / `output_tokens`
+    `synopsis` is None when the call failed; `error` holds the message
+    (`llm_call.CONTENT_FILTERED` when Bedrock content-filtered the call).
+    `model` is the Bedrock model used. `input_tokens` / `output_tokens`
     feed `utils.llm_cost.CostAccumulator.record`.
     """
 
@@ -104,8 +103,7 @@ def generate_synopsis(
         journal, year, abstract: optional context; abstract is the
             primary driver of synopsis content.
         client: Bedrock client; defaults to the shared lazy singleton in
-            `pipeline_enrichment.llm_call`. The OpenAI content-filter
-            fallback's client is managed inside that module.
+            `pipeline_enrichment.llm_call`.
         model: Bedrock model ID (default SONNET_MODEL).
         max_tokens: Bedrock response token cap. The synopsis JSON object
             is tiny, so 512 is ample.

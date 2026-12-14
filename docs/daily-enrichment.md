@@ -15,8 +15,8 @@ in the loop.
 before 2026-10-27). On a Bedrock
 content-filter block (Sonnet 4.6 reproducibly filters WCM biomedical
 animal-model abstracts — see `sonnet-content-filter-on-dense-scoring.md`),
-each call falls back once to OpenAI gpt-5.1 on the same prompt; only a
-filtered-*and*-fallback-failed paper becomes a per-PMID failure.
+the call is not retried on another vendor: the paper gets no synopsis or
+score and is a per-PMID failure with the error `content_filtered`.
 
 ## Prerequisites — Fargate task (production)
 
