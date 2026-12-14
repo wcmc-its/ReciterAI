@@ -16,7 +16,7 @@
       "name": "reciterai-enrichment",
       "image": "{IMAGE_URI}",
       "essential": true,
-      "command": ["python", "-m", "scripts.run_daily_enrichment"],
+      "command": ["sh", "-c", "python -m scripts.run_daily_enrichment; rc=$?; python -m scripts.t0_substage --kind paper --apply --max-usd 2; python -m scripts.t0_substage --kind grant --apply --max-usd 2; exit $rc"],
       "environment": [
         {"name": "AWS_DEFAULT_REGION", "value": "us-east-1"},
         {"name": "RECITERAI_ALERT_MENTION_UPN", "value": "paa2013@med.cornell.edu"},
