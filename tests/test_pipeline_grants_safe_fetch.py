@@ -192,3 +192,12 @@ def test_staff_submission_fetch_does_not_consult_robots(monkeypatch):
 def test_crawl_delay_read_from_robots(monkeypatch):
     _site(monkeypatch, "User-agent: *\nCrawl-delay: 10\n")
     assert SF.crawl_delay("https://a.org/grants") == 10.0
+
+
+def test_spaces_and_accents_in_a_link_are_encoded_once(monkeypatch):
+    asked = []
+    monkeypatch.setattr("socket.getaddrinfo", _resolver({"fund.example.org": PUBLIC}))
+    monkeypatch.setattr("urllib.request.urlopen",
+                        lambda req, timeout: asked.append(req.full_url) or _FakeResponse(LONG_BODY))
+    fetch_page_text("https://fund.example.org/Our Grants/médical%20one?q=a b&c=d")
+    assert asked == ["https://fund.example.org/Our%20Grants/m%C3%A9dical%20one?q=a%20b&c=d"]
