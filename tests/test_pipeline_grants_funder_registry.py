@@ -1,0 +1,253 @@
+"""Funder page registry: synthetic pages only (no real funder data in this repo)."""
+import pytest
+
+from pipeline_grants import funder_registry as R
+from pipeline_grants.ingest_submissions import corpus_record
+
+TODAY = "2026-12-17"
+PAD = " Lorem ipsum about the foundation and its mission." * 12
+
+LISTING = {"url": "https://fund.example.org/grants/", "text": (
+    "Our grants. Alpha Investigator Award (AIA) Open to Applications, deadline January 11, 2027. "
+    "Beta Fellowship deadline February 2, 2027." + PAD),
+    "links": [("https://fund.example.org/grants/alpha-investigator-award/", "Alpha Investigator Award"),
+              ("https://fund.example.org/about/", "About us")]}
+OWN_CLOSED = {"url": "https://fund.example.org/grants/alpha-investigator-award/",
+              "text": "Alpha Investigator Award (AIA). Invited Applicants Only." + PAD, "links": []}
+OWN_OPEN = {"url": "https://fund.example.org/grants/alpha-investigator-award/",
+            "text": "Alpha Investigator Award (AIA). Applications due January 11, 2027." + PAD, "links": []}
+
+
+class FakeBedrock:
+    """Answers by which page is in the prompt; records calls."""
+
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    def call_json(self, model, messages, system=None, **kw):
+        content = messages[0]["content"]
+        self.calls.append(content[:80])
+        for marker, answer in self.answers:
+            if marker in content:
+                return answer
+        return {"funder_status": "unknown", "programs": []}
+
+
+def prog(title, status, date, quote, page):
+    return {"title": title, "status": status, "first_deadline": date, "quote": quote, "page": page}
+
+
+LISTING_READ = {"funder_status": "open_deadline", "status_quote": "", "programs": [
+    prog("Alpha Investigator Award (AIA)", "open_deadline", "2027-01-11",
+         "Open to Applications, deadline January 11, 2027", LISTING["url"]),
+    prog("Beta Fellowship", "open_deadline", "2027-02-02", "Beta Fellowship deadline February 2, 2027", LISTING["url"]),
+]}
+
+
+def test_quote_must_be_on_the_page():
+    assert R.quote_on_page("Deadline:  May 1,\n2027", "x deadline may 1 2027 y")
+    assert not R.quote_on_page("due May 2, 2027", "due May 1, 2027")
+    assert not R.quote_on_page("May", "May")  # too short to prove anything
+
+
+def test_check_programs_drops_unquoted_and_demotes_past_or_missing_dates():
+    read = {"programs": [
+        prog("Real", "open_deadline", "2027-03-01", "Beta Fellowship deadline February 2, 2027", LISTING["url"]),
+        prog("Invented", "open_deadline", "2027-03-01", "Apply by March 1, 2027", LISTING["url"]),
+        prog("Past", "open_deadline", "2026-01-01", "Beta Fellowship deadline February 2, 2027", LISTING["url"]),
+        prog("Bad date", "open_deadline", "2027-02-30", "Beta Fellowship deadline February 2, 2027", LISTING["url"]),
+    ]}
+    kept, drops = R.check_programs(read, [LISTING], TODAY)
+    assert [p["title"] for p in kept] == ["Real", "Past", "Bad date"]
+    assert [p["status"] for p in kept] == ["open_deadline", "unknown", "unknown"]
+    assert drops == ["'Invented': quote not on the page"]
+
+
+def test_quote_found_on_another_page_reassigns_the_page():
+    other = {"url": "https://fund.example.org/b/", "text": "Gamma due March 3, 2027." + PAD}
+    kept, _ = R.check_programs({"programs": [prog("Gamma", "open_deadline", "2027-03-03",
+                                                  "Gamma due March 3, 2027", LISTING["url"])]},
+                               [LISTING, other], TODAY)
+    assert kept[0]["page"] == other["url"]
+
+
+def test_own_page_candidates_follow_the_matching_link():
+    cands = R.own_page_candidates("Alpha Investigator Award (AIA)", LISTING["url"], LISTING["links"], [LISTING])
+    assert cands == ["https://fund.example.org/grants/alpha-investigator-award/"]
+
+
+def test_listing_claim_is_rejected_when_own_page_disagrees():
+    """A listing says open; the program's own page says invited applicants only."""
+    br = FakeBedrock([
+        ("Invited Applicants Only", {"funder_status": "invitation_only", "programs": [
+            prog("Alpha Investigator Award", "invitation_only", None, "Invited Applicants Only", OWN_CLOSED["url"])]}),
+        ("Our grants.", LISTING_READ),
+    ])
+    res = R.assess_funder("Example Fund", [LISTING], bedrock=br, fetch=lambda u: OWN_CLOSED, today=TODAY)
+    by = {p["title"]: p for p in res["programs"]}
+    alpha, beta = by["Alpha Investigator Award (AIA)"], by["Beta Fellowship"]
+    assert (alpha["status"], alpha["confirmed"]) == ("invitation_only", False)
+    # Beta has no own page anywhere: it still shows the funder is open, but makes no grant.
+    assert (beta["status"], beta["confirmed"]) == ("open_deadline", False)
+    assert res["status"] == "open_deadline"
+    assert R.plan_grants(res, [], TODAY) == []
+
+
+def test_listing_claim_confirmed_on_own_page_becomes_a_grant():
+    br = FakeBedrock([
+        ("Applications due January 11", {"funder_status": "open_deadline", "programs": [
+            prog("Alpha Investigator Award", "open_deadline", "2027-01-11",
+                 "Applications due January 11, 2027", OWN_OPEN["url"])]}),
+        ("Our grants.", LISTING_READ),
+    ])
+    res = R.assess_funder("Example Fund", [LISTING], bedrock=br, fetch=lambda u: OWN_OPEN, today=TODAY)
+    assert res["status"] == "open_deadline"
+    actions = R.plan_grants(res, [], TODAY)
+    assert [a[0] for a in actions] == ["new"]
+    opp = actions[0][1]
+    assert (opp.source, opp.due_date, opp.source_url, opp.sponsor) == (
+        "funder_page", "2027-01-11", OWN_OPEN["url"], "Example Fund")
+
+
+def test_own_page_that_does_not_say_leaves_the_listing_claim_unconfirmed():
+    vague = {**OWN_OPEN, "text": "Alpha Investigator Award (AIA). Details to come." + PAD}
+    br = FakeBedrock([
+        ("Details to come", {"funder_status": "unknown", "programs": [
+            prog("Alpha Investigator Award", "unknown", None, "Details to come", vague["url"])]}),
+        ("Our grants.", LISTING_READ),
+    ])
+    res = R.assess_funder("Example Fund", [LISTING], bedrock=br, fetch=lambda u: vague, today=TODAY)
+    alpha = {p["title"]: p for p in res["programs"]}["Alpha Investigator Award (AIA)"]
+    assert (alpha["status"], alpha["confirmed"]) == ("open_deadline", False)
+    assert res["status"] == "open_deadline" and R.plan_grants(res, [], TODAY) == []
+
+
+def test_program_on_its_own_page_needs_no_second_read():
+    page = {"url": "https://fund.example.org/delta/", "text": "Delta Award. Letters of intent due March 9, 2027." + PAD}
+    br = FakeBedrock([("Delta Award", {"funder_status": "open_deadline", "programs": [
+        prog("Delta Award", "open_deadline", "2027-03-09", "Letters of intent due March 9, 2027", page["url"])]})])
+    res = R.assess_funder("Example Fund", [page], bedrock=br, fetch=lambda u: None, today=TODAY)
+    assert len(br.calls) == 1 and res["status"] == "open_deadline"
+
+
+def test_undated_programs_set_status_but_never_make_grants():
+    page = {"url": "https://fund.example.org/e/", "text": "Epsilon grants are accepted all year." + PAD}
+    br = FakeBedrock([("Epsilon", {"funder_status": "open_all_year", "programs": [
+        prog("Epsilon Grant", "open_all_year", None, "Epsilon grants are accepted all year", page["url"])]})])
+    res = R.assess_funder("Example Fund", [page], bedrock=br, fetch=lambda u: None, today=TODAY)
+    assert res["status"] == "open_all_year"
+    assert R.plan_grants(res, [], TODAY) == []
+
+
+def _result(due, title="Delta Award"):
+    return {"funder": "Example Fund", "programs": [
+        {"title": title, "status": "open_deadline", "confirmed": True, "first_deadline": due,
+         "page": "https://fund.example.org/delta/", "quote": "x"}]}
+
+
+def _held(due, source="funder_page"):
+    return corpus_record(opportunity_id=f"{source}:delta-abc123", source=source, title="Delta Award",
+                         sponsor="Example Fund", source_url="https://fund.example.org/delta/", due_date=due)
+
+
+def test_returning_program_replaces_last_years_row_under_its_id():
+    corpus = [_held("2026-03-09")]
+    actions = R.plan_grants(_result("2027-03-09"), corpus, TODAY)
+    assert actions[0][0] == "replace"
+    assert actions[0][1].opportunity_id == "funder_page:delta-abc123"
+    assert len(corpus) == 1 and corpus[0]["due_date"] == "2027-03-09"
+
+
+def test_current_program_with_a_moved_date_updates_and_same_date_is_left():
+    corpus = [_held("2027-03-01")]
+    assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [
+        ("update", "funder_page:delta-abc123", {"due_date": {"S": "2027-03-09"}})]
+    assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [("same", "funder_page:delta-abc123")]
+
+
+def test_held_program_from_another_source_is_matched_not_duplicated():
+    corpus = [_held("2027-03-09", source="manual_url")]
+    assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [("same", "manual_url:delta-abc123")]
+
+
+def test_source_id_ignores_the_page():
+    assert R.make_source_id("Fund", "Delta Award") == R.make_source_id("fund", "delta award")
+    assert R.make_source_id("Fund", "Delta Award") != R.make_source_id("Other", "Delta Award")
+
+
+def test_fetcher_caches_and_spaces_requests_per_host():
+    calls, sleeps = [], []
+
+    def fetch(url):
+        calls.append(url)
+        return url, "text", []
+
+    f = R.Fetcher(fetch=fetch, delay=1.0, sleep=sleeps.append, host_delay=lambda u: 0)
+    f("https://a.org/1"); f("https://a.org/1"); f("https://a.org/2"); f("https://b.org/1")
+    assert calls == ["https://a.org/1", "https://a.org/2", "https://b.org/1"]
+    assert len(sleeps) == 1  # only the second a.org fetch waited
+
+
+def test_fetcher_records_refusals():
+    from pipeline_grants.safe_fetch import FetchRejected
+
+    def fetch(url):
+        raise FetchRejected("robots_disallowed", url)
+
+    f = R.Fetcher(fetch=fetch, delay=0, host_delay=lambda u: 0)
+    assert f("https://a.org/x") is None and f.errors == {"https://a.org/x": "robots_disallowed"}
+
+
+class FakeDynamo:
+    def __init__(self, hashes=None):
+        self.hashes, self.puts = hashes or {}, []
+
+    def get_paginator(self, op):
+        hashes = self.hashes
+
+        class P:
+            def paginate(self, **kw):
+                if op == "query":
+                    yield {"Items": [{"SK": {"S": u}, "text_hash": {"S": h}} for u, h in hashes.items()]}
+                else:
+                    yield {"Items": []}
+        return P()
+
+    def put_item(self, **kw):
+        self.puts.append(kw)
+
+    def update_item(self, **kw):
+        self.puts.append(kw)
+
+
+def test_run_skips_funders_whose_pages_are_unchanged():
+    page = {"url": "https://fund.example.org/delta/", "text": "Delta Award due March 9, 2027." + PAD, "links": []}
+    client = FakeDynamo({page["url"]: R.text_hash(page["text"])})
+    br = FakeBedrock([])
+    s = R.run([{"funder": "Example Fund", "pages": [page["url"]]}], client=client, bedrock=br,
+              fetch=lambda u: page, today=TODAY)
+    assert s["unchanged"] == 1 and s["read"] == 0 and br.calls == []
+
+
+def test_dry_run_reads_but_writes_nothing():
+    page = {"url": "https://fund.example.org/delta/", "text": "Delta Award due March 9, 2027." + PAD, "links": []}
+    client = FakeDynamo()
+    br = FakeBedrock([("Delta", {"funder_status": "open_deadline", "programs": [
+        prog("Delta Award", "open_deadline", "2027-03-09", "Delta Award due March 9, 2027", page["url"])]})])
+    s = R.run([{"funder": "Example Fund", "pages": [page["url"]]}], client=client, bedrock=br,
+              fetch=lambda u: page, today=TODAY)
+    assert (s["read"], s["new"], s["dry_run"]) == (1, 1, True)
+    assert client.puts == []
+
+
+def test_load_registry_keeps_https_pages_only(tmp_path):
+    p = tmp_path / "r.json"
+    p.write_text('[{"funder": " X ", "pages": ["https://x.org/g", "http://x.org/h"]}, {"funder": ""}]')
+    assert R.load_registry(str(p)) == [{"funder": "X", "pages": ["https://x.org/g"]}]
+
+
+def test_fetcher_honours_a_longer_crawl_delay():
+    sleeps = []
+    f = R.Fetcher(fetch=lambda u: (u, "t", []), delay=1.0, sleep=sleeps.append, host_delay=lambda u: 10)
+    f("https://a.org/1"); f("https://a.org/2")
+    assert len(sleeps) == 1 and sleeps[0] > 9

@@ -130,3 +130,65 @@ def test_strip_html_text_removes_script_blocks():
     )
     assert text == "Visible & decoded"
     assert len("x" * MIN_TEXT_CHARS) == MIN_TEXT_CHARS  # constant exported for callers
+
+
+# --- robots.txt (scheduled reads only) ---------------------------------------
+
+import pipeline_grants.safe_fetch as SF
+
+
+def _site(monkeypatch, robots, robots_status=200):
+    """a.org serves ``robots`` at /robots.txt (or the given HTTP error) and LONG_BODY elsewhere."""
+    SF._ROBOTS.clear()
+    monkeypatch.setattr("socket.getaddrinfo", _resolver({"a.org": PUBLIC}))
+    seen = []
+
+    def urlopen(req, timeout):
+        seen.append(req.full_url)
+        if req.full_url.endswith("/robots.txt"):
+            if robots_status != 200:
+                raise urllib.error.HTTPError(req.full_url, robots_status, "x", {}, None)
+            return _FakeResponse(robots, content_type="text/plain")
+        return _FakeResponse('<a href="/grants/x">X grant</a><a href="http://a.org/y">insecure</a>' + LONG_BODY)
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    return seen
+
+
+def test_fetch_page_obeys_robots_disallow(monkeypatch):
+    seen = _site(monkeypatch, "User-agent: *\nDisallow: /private/\n")
+    with pytest.raises(FetchRejected) as e:
+        SF.fetch_page("https://a.org/private/page")
+    assert e.value.code == "robots_disallowed"
+    assert seen == ["https://a.org/robots.txt"]  # the page itself was never requested
+
+
+def test_fetch_page_obeys_a_rule_for_our_agent(monkeypatch):
+    _site(monkeypatch, "User-agent: ReciterAI\nDisallow: /\n")
+    with pytest.raises(FetchRejected):
+        SF.fetch_page("https://a.org/grants")
+
+
+def test_fetch_page_allowed_returns_text_and_https_links(monkeypatch):
+    _site(monkeypatch, "User-agent: *\nDisallow: /private/\n")
+    final, text, links = SF.fetch_page("https://a.org/grants")
+    assert final == "https://a.org/grants" and "Research grant details" in text
+    assert links == [("https://a.org/grants/x", "X grant")]
+
+
+def test_missing_robots_allows_and_forbidden_robots_disallows(monkeypatch):
+    _site(monkeypatch, "", robots_status=404)
+    assert SF.robots_allowed("https://a.org/grants")
+    _site(monkeypatch, "", robots_status=403)
+    assert not SF.robots_allowed("https://a.org/grants")
+
+
+def test_staff_submission_fetch_does_not_consult_robots(monkeypatch):
+    seen = _site(monkeypatch, "User-agent: *\nDisallow: /\n")
+    assert "Research grant details" in fetch_page_text("https://a.org/grants")
+    assert seen == ["https://a.org/grants"]
+
+
+def test_crawl_delay_read_from_robots(monkeypatch):
+    _site(monkeypatch, "User-agent: *\nCrawl-delay: 10\n")
+    assert SF.crawl_delay("https://a.org/grants") == 10.0
