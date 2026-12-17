@@ -66,8 +66,8 @@ map on the queue item. Items without it behave exactly as above.
 
 - One submission is one program. The page is fetched only to fill blanks, and an unreadable
   page no longer loses the grant. Email deadlines beat page deadlines.
-- The program is matched to a held row by program page, then title, then title without generic
-  words (`find_held`). What happens next depends on that row:
+- The program is matched to a held row by program page, then title, then title without filler
+  words (`find_held`). The match must be the only one; when unsure it adds a grant. What happens next depends on that row:
 
 | Held row | Result |
 |---|---|
@@ -76,6 +76,9 @@ map on the queue item. Items without it behave exactly as above.
 | Current, and the WCM deadline is new or changed | Only the `wcm_*` fields change (plus status and due date when it is not a grants.gov row). The submission is `processed` with no produced ids |
 | Current, same round | Rejected as a duplicate |
 
+- A row rewritten under its own id counts as produced by that submission. Suppressing the
+  submission and running `--cleanup-suppressed --apply` deletes it, even if it was first a
+  curated row. A row that only took WCM fields is never deleted this way.
 - WCM's own rules are stored as `wcm_internal_deadline`, `wcm_sponsor_deadline`,
   `wcm_application_limit`, `wcm_shared_with_ithaca` and `wcm_page`. They survive the daily
   sweep through `PRESERVED_ATTRS`. They are for signed-in WCM people only: never publish them.

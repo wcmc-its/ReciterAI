@@ -396,6 +396,45 @@ def test_find_held_evidence_order():
     assert _find([_held(title="Young Investigator Award", sponsor="Beta Society")], "Young Investigator Award", sponsor="Acme Fund") is None
 
 
+def test_find_held_keeps_different_programs_apart():
+    # real pairs from the review: one funder's two programs, and one title at several funders
+    assert _find([_held(title="St. Baldrick's Fellowship Award")], "St. Baldrick's Foundation: Research Grants") is None
+    held = [_held(title="Acme Scholars", source_url=WCM + "acme-a")]
+    assert _find(held, "Acme Scholars", [WCM + "acme-2027"]) == "wcm_curated:acme"   # same title, new page
+    assert _find(held, "Acme Scholars Award", [WCM + "acme-b"]) is None              # reworded and a new page
+    many = [_held(title="Postdoctoral Fellowships", sponsor=f"American {x} Society") for x in ("Cancer", "Heart")]
+    assert _find(many, "Postdoctoral Fellowships") is None
+    assert _find(many[:1], "Postdoctoral Fellowships", sponsor="American Heart Association") is None
+    assert _find(many, "Postdoctoral Fellowships", sponsor="American Cancer Society") == "wcm_curated:acme"
+
+
+def test_agency_prefix_submitted_twice_is_one_grant(monkeypatch):
+    corpus = []
+    d = _details(title="NIH: Widget Biology Centers (P50)")
+    assert _run(monkeypatch, d, corpus)["status"] == "processed"
+    assert "duplicate" in _run(monkeypatch, d, corpus, url="https://other.org/x")["reject_reason"]
+
+
+def test_next_years_round_clears_last_years_limit(monkeypatch):
+    held = _held(wcm_internal_deadline="2026-12-20", due_date="2027-01-05")
+    _, attrs = _run(monkeypatch, _details(internal_deadline="2027-12-01", sponsor_deadline="", limit=""), [held])["wcm_update"]
+    assert attrs["wcm_application_limit"] == {"NULL": True}
+    assert attrs["due_date"] == {"S": ""} and held["due_date"] == ""   # before WCM's deadline: last round's
+
+
+def test_sponsor_date_alone_does_not_reopen_a_closed_round(monkeypatch):
+    held = _held(wcm_internal_deadline="2026-12-01", due_date="2027-02-01")
+    d = _details(internal_deadline="", sponsor_deadline="2027-02-01")
+    assert "duplicate" in _run(monkeypatch, d, [held])["reject_reason"]
+    assert _run(monkeypatch, {**d, "sponsor_deadline": "2027-11-01"}, [held])["produced"] == ["wcm_curated:acme"]
+
+
+def test_page_about_another_program_is_ignored(monkeypatch):
+    page = [{"title": "Totally Different Prize", "synopsis": "Wrong.", "due_date": "2020-01-01"}]
+    item = _run(monkeypatch, _details(description="", internal_deadline="", sponsor_deadline=""), page=page)["items"][0]
+    assert "Wrong." not in item["synopsis"]["S"]
+
+
 def test_sole_amount():
     assert mod._sole_amount("Up to $1.5 million over 3 years") == 1500000
     assert mod._sole_amount("$250K-$350K for 2 years") is None

@@ -41,6 +41,7 @@ import hashlib
 import logging
 import re
 import urllib.parse
+from datetime import date
 
 from boto3.dynamodb.types import TypeDeserializer
 
@@ -110,7 +111,13 @@ def _amount(value):
 
 def _iso_date(value) -> str:
     value = (value or "").strip() if isinstance(value, str) else ""
-    return value if _ISO_DATE_RE.match(value) else ""
+    if not _ISO_DATE_RE.match(value):
+        return ""
+    try:
+        date.fromisoformat(value)
+    except ValueError:  # 2027-02-30
+        return ""
+    return value
 
 
 def build_opportunity(program: dict, *, url: str, ingested_at: str) -> Opportunity:
@@ -159,6 +166,23 @@ def _program_page(url: str) -> str:
     return m.group(1).lower() if m else ""
 
 
+# "NIH: Centers for X" in an email is "Centers for X" on grants.gov.
+_AGENCY_PREFIX_RE = re.compile(r"^(?:National Institutes of Health \(NIH\)|NIH|NSF|CDC)\s*[:\u2013-]\s*")
+# Words that vary between two names for ONE program. "research" and "fellowship" are not here:
+# a funder's research grant and its fellowship are different programs.
+_FILLER = frozenset("award awards grant grants program programs foundation fund".split())
+# Words many funders share. A title made only of these needs the funder to agree as well.
+_COMMON = _FILLER | frozenset(
+    "research fellowship fellowships fellow fellows scholar scholars scholarship postdoctoral predoctoral "
+    "doctoral young new early senior junior career development investigator investigators faculty scientist "
+    "scientists medical clinical biomedical science sciences health cancer pilot seed project projects "
+    "innovation innovative training independent independence exceptional annual s".split())
+
+
+def match_tokens(title: str) -> frozenset:
+    return title_tokens(_AGENCY_PREFIX_RE.sub("", title or ""))
+
+
 _CORPUS_FIELDS = ("opportunity_id", "source", "source_url", "title", "sponsor", "synopsis",
                   "eligibility_raw", "due_date", "wcm_internal_deadline", "wcm_page")
 
@@ -167,6 +191,7 @@ def corpus_record(**fields) -> dict:
     """One held grant, reduced to what matching and updating need."""
     rec = {name: fields.get(name) or "" for name in _CORPUS_FIELDS}
     rec["tokens"] = title_tokens(rec["title"])
+    rec["match"] = match_tokens(rec["title"])
     rec["pages"] = {_program_page(rec["source_url"]), _program_page(rec["wcm_page"])} - {""}
     return rec
 
@@ -198,36 +223,37 @@ def is_stale(rec: dict, today: str, *, incoming_dated: bool) -> bool:
     return deadline < today if deadline else incoming_dated
 
 
-# "NIH: Centers for X" in an email is "Centers for X" on grants.gov.
-_AGENCY_PREFIX_RE = re.compile(r"^(?:National Institutes of Health \(NIH\)|NIH|NSF|CDC)\s*[:\u2013-]\s*")
-
-
 def find_held(corpus: list, *, title: str, sponsor: str, urls: list, today: str,
               incoming_dated: bool):
     """The held row for the same program, or None. Strongest evidence first: the same
-    program page, the same title, then the same title without generic words ("award",
-    "program"). A current row beats a stale one. Page and loose matches must be unique:
-    updating the wrong grant is worse than keeping two."""
+    program page, the same title, then the same title without filler words. A current row
+    beats a stale one, and the match must be the only one: updating the wrong grant is
+    worse than keeping two."""
     pages = {_program_page(u) for u in urls} - {""}
-    title = _AGENCY_PREFIX_RE.sub("", title)
-    tokens, loose, funder = title_tokens(title), norm_tokens(title), norm_tokens(sponsor)
+    tokens, funder = match_tokens(title), norm_tokens(sponsor)
 
-    def same_funder(rec):
-        held = norm_tokens(rec["sponsor"])
-        return not funder or not held or bool(funder & held)
+    def funder_fits(rec):
+        held_funder = norm_tokens(rec["sponsor"])
+        return bool(tokens - _COMMON) or bool(
+            funder and held_funder and (funder <= held_funder or held_funder <= funder))
 
     tiers = (
-        (True, [r for r in corpus if pages & r["pages"]]),
-        (False, [r for r in corpus if tokens and r["tokens"] == tokens and same_funder(r)]),
-        (True, [r for r in corpus
-                if len(loose) > 1 and norm_tokens(r["title"]) == loose and same_funder(r)]),
+        [r for r in corpus if pages & r["pages"]],
+        [r for r in corpus if tokens and r["match"] == tokens and funder_fits(r)],
+        [r for r in corpus if len(tokens - _FILLER) > 1
+         and r["match"] - _FILLER == tokens - _FILLER and funder_fits(r)
+         # WCM can give one program a new page each year, so this only vetoes a reworded title.
+         and not (pages and r["pages"])],
     )
-    for must_be_unique, rows in tiers:
-        current = [r for r in rows if not is_stale(r, today, incoming_dated=incoming_dated)]
-        rows = current or rows
-        if rows and (len(rows) == 1 or not must_be_unique):
+    for rows in tiers:
+        rows = [r for r in rows if not is_stale(r, today, incoming_dated=incoming_dated)] or rows
+        if len(rows) == 1:
             return rows[0]
     return None
+
+
+def _days_between(a: str, b: str) -> int:
+    return abs((date.fromisoformat(a) - date.fromisoformat(b)).days)
 
 
 _DESERIALIZER = TypeDeserializer()
@@ -344,8 +370,15 @@ def _page_program(url: str, title: str, bedrock) -> dict:
     except FetchRejected as exc:
         log.info("page not read, using the email alone (%s): %s", url, exc)
         return {}
-    same = [p for p in programs if norm_tokens(p["title"]) == norm_tokens(title)]
-    return (same or (programs if len(programs) == 1 else [{}]))[0]
+    wanted = match_tokens(title)
+    same = [p for p in programs if match_tokens(p["title"]) - _FILLER == wanted - _FILLER]
+    # A page about one program may word the title differently, but must share a telling word.
+    alone = [p for p in programs if len(programs) == 1 and match_tokens(p["title"]) & wanted - _COMMON]
+    return (same or alone or [{}])[0]
+
+
+# Extensions seen in the email archive run days to weeks; the next round is a year or a half-year on.
+_SAME_ROUND_DAYS = 90
 
 
 def _process_details(sub: dict, details: dict, *, corpus: list, score: bool, bedrock, **scorer) -> dict:
@@ -370,17 +403,22 @@ def _process_details(sub: dict, details: dict, *, corpus: list, score: bool, bed
     held = find_held(corpus, title=title, sponsor=_text(details.get("sponsor")),
                      urls=[url, _text(details.get("wcm_page"))], today=today,
                      incoming_dated=bool(internal or due))
+    if (held and due and not internal and held["wcm_internal_deadline"] and held["due_date"] >= today
+            and _days_between(due, held["due_date"]) <= _SAME_ROUND_DAYS):
+        # The sponsor is still open but WCM's deadline is known and passed: not a new round.
+        return _rejected(f"'{title}': duplicate of {held['opportunity_id']}")
     if held and not is_stale(held, today, incoming_dated=bool(internal or due)):
         if not internal or internal == held["wcm_internal_deadline"]:
             return _rejected(f"'{title}': duplicate of {held['opportunity_id']}")
         if held["source"] != "grants_gov":  # the daily sweep owns a grants.gov row's own fields
             attrs["status"] = {"S": status}
-            if due:
+            if due or held["due_date"] < internal:  # a date before WCM's own is last round's
                 attrs["due_date"] = {"S": due}
-        if held["wcm_internal_deadline"] >= today:
+        if (held["wcm_internal_deadline"] >= today
+                and _days_between(internal, held["wcm_internal_deadline"]) <= _SAME_ROUND_DAYS):
             # Same round, moved deadline: what this email leaves out still stands.
             attrs = {k: v for k, v in attrs.items() if "NULL" not in v}
-        held.update(wcm_internal_deadline=internal, due_date=attrs.get("due_date", {}).get("S") or held["due_date"])
+        held.update(wcm_internal_deadline=internal, due_date=attrs["due_date"]["S"] if "due_date" in attrs else held["due_date"])
         # Not in ``produced``: suppressing this submission must not delete a row it only annotated.
         return {"status": "processed", "produced": [], "reject_reason": None, "items": [],
                 "artifact": [], "wcm_update": (held["opportunity_id"], attrs)}
@@ -537,7 +575,12 @@ def drain(*, dry_run: bool = False) -> dict:
             continue
         persisted += put_grants(dynamo, outcome["items"])
         if "wcm_update" in outcome:
-            apply_wcm_update(dynamo, *outcome["wcm_update"])
+            try:
+                apply_wcm_update(dynamo, *outcome["wcm_update"])
+            except Exception as exc:  # noqa: BLE001 - same skip-and-continue; stays pending
+                failed += 1
+                log.warning("skip submission %s: WCM fields not written: %s", sub["sk"], exc)
+                continue
         mark_submission(dynamo, sub["sk"], status=outcome["status"],
                         produced=outcome["produced"], reject_reason=outcome["reject_reason"])
         if outcome["status"] == "processed":
