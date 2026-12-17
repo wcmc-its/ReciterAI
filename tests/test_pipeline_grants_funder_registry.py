@@ -290,7 +290,7 @@ def test_description_comes_from_passages_found_on_the_page():
     p = res["programs"][0]
     assert p["about"] == ["The Delta Award supports basic research in immunology and microbiology."]
     opp = R.plan_grants(res, [], TODAY)[0][1]
-    assert opp.synopsis == ("The Delta Award supports basic research in immunology and microbiology."
+    assert opp.synopsis == ("Delta Award. Example Fund. The Delta Award supports basic research in immunology and microbiology."
                             "\n\nAward: Awards are $300,000 over three years.")
     assert opp.eligibility_raw == "Applicants must hold a faculty appointment at a US institution."
     assert opp.award_ceiling == 300000

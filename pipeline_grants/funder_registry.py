@@ -369,7 +369,8 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
         if prog.get("left_out"):
             continue  # students only, a job, a contest: see ``left_out``
         about, award = " ".join(prog.get("about") or []), prog.get("award") or ""
-        synopsis = about or f"{prog['title']}. {result['funder']}. {prog.get('quote', '')}".strip()
+        # The funder's name stays in the text: it often carries the field ("... Society of Hematology").
+        synopsis = f"{prog['title']}. {result['funder']}. {about or prog.get('quote', '')}".strip()
         opp = build_opportunity(
             {"title": prog["title"], "sponsor": result["funder"], "due_date": due,
              "synopsis": f"{synopsis}\n\nAward: {award}" if award else synopsis,
