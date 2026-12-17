@@ -12,6 +12,7 @@ Measures, as in the pilot: funders whose status is right; and of the deadlines w
 publish as grants, how many are not in the answer key.
 
     python -m pipeline_grants.funder_registry_eval --pilot DIR [--right-pages] [--live-confirm]
+    python -m pipeline_grants.funder_registry_eval --pilot DIR --registry FILE --live-confirm
     python -m pipeline_grants.funder_registry_eval --pilot DIR --score-file DIR/reader-b.json
 """
 import argparse
@@ -64,6 +65,7 @@ def main(argv=None) -> int:
     p.add_argument("--pilot", required=True, help="private pilot folder")
     p.add_argument("--score-file", help="score a saved reader output ({results: {funder: read}}) instead of running")
     p.add_argument("--right-pages", action="store_true", help="add pages-right.json, as a curated registry would")
+    p.add_argument("--registry", help="read this registry's pages live instead of the saved ones (tests page finding)")
     p.add_argument("--live-confirm", action="store_true",
                    help="fetch listing pages' links and programs' own pages live (robots.txt obeyed)")
     p.add_argument("--today", default="2026-12-17", help="the pilot's date")
@@ -78,7 +80,13 @@ def main(argv=None) -> int:
         report(score(results, key, adj))
         return 0
 
-    pages = load(pilot, "pages.json")
+    if a.registry:
+        with ThreadPoolExecutor(6) as ex:
+            found = R.load_registry(a.registry)
+            live = ex.map(lambda r: list(filter(None, map(R.Fetcher(), r["pages"]))), found)
+            pages = {r["funder"]: ps for r, ps in zip(found, live) if ps}
+    else:
+        pages = load(pilot, "pages.json")
     if a.right_pages:
         for f, extra in load(pilot, "pages-right.json", {}).items():
             pages[f] = pages.get(f, []) + [x for x in extra if x["url"] not in {y["url"] for y in pages.get(f, [])}]
