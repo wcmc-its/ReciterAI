@@ -22,6 +22,7 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.robotparser
 
 MAX_BYTES = 2 * 1024 * 1024
 TIMEOUT_S = 15
@@ -70,22 +71,20 @@ def strip_html_text(body: str) -> str:
     return _WS_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", no_blocks))).strip()
 
 
-def fetch_page_text(url: str) -> str:
-    """Fetch ``url`` under the guard and return its visible text.
-
-    Raises FetchRejected with code ``https_required`` / ``invalid_url`` /
-    ``ssrf_blocked`` / ``too_many_redirects`` / ``content_type_unsupported`` /
-    ``content_too_thin`` / ``fetch_failed``.
-    """
+def _get(url: str, *, accepted=_ACCEPTED_TYPES, obey_robots: bool = False):
+    """Guarded GET -> (final_url, content_type, body). Every redirect hop is re-validated,
+    and with ``obey_robots`` each hop must also be allowed by its host's robots.txt."""
     current = url.strip()
     for _ in range(MAX_REDIRECTS + 1):
         _require_public_https(current)
+        if obey_robots and not robots_allowed(current):
+            raise FetchRejected("robots_disallowed", current)
         request = urllib.request.Request(current, headers={"User-Agent": _USER_AGENT})
         try:
             # Cookies/auth are never attached: a bare opener per hop, no CookieJar.
             with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
                 content_type = response.headers.get_content_type()
-                if content_type not in _ACCEPTED_TYPES:
+                if content_type not in accepted:
                     raise FetchRejected("content_type_unsupported", f"{content_type} at {current}")
                 raw = response.read(MAX_BYTES)  # cap; a longer page is truncated
                 charset = response.headers.get_content_charset() or "utf-8"
@@ -101,13 +100,84 @@ def fetch_page_text(url: str) -> str:
             raise FetchRejected("fetch_failed", f"HTTP {exc.code} at {current}") from exc
         except OSError as exc:  # URLError, socket timeout, TLS failure
             raise FetchRejected("fetch_failed", f"{exc} at {current}") from exc
-
-        body = raw.decode(charset, errors="replace")
-        text = strip_html_text(body) if content_type == "text/html" else _WS_RE.sub(" ", body).strip()
-        if len(text) < MIN_TEXT_CHARS:
-            raise FetchRejected(
-                "content_too_thin",
-                f"only {len(text)} chars of text at {current} (JS-rendered or empty page?)",
-            )
-        return text
+        return current, content_type, raw.decode(charset, errors="replace")
     raise FetchRejected("too_many_redirects", url)
+
+
+def _page_text(content_type: str, body: str, url: str) -> str:
+    text = strip_html_text(body) if content_type == "text/html" else _WS_RE.sub(" ", body).strip()
+    if len(text) < MIN_TEXT_CHARS:
+        raise FetchRejected(
+            "content_too_thin",
+            f"only {len(text)} chars of text at {url} (JS-rendered or empty page?)",
+        )
+    return text
+
+
+def fetch_page_text(url: str) -> str:
+    """Fetch ``url`` under the guard and return its visible text.
+
+    Raises FetchRejected with code ``https_required`` / ``invalid_url`` /
+    ``ssrf_blocked`` / ``too_many_redirects`` / ``content_type_unsupported`` /
+    ``content_too_thin`` / ``fetch_failed``.
+
+    robots.txt is NOT consulted here: this path serves one URL a staff member pasted,
+    like a browser would. Scheduled reading uses ``fetch_page``, which obeys it.
+    """
+    final, content_type, body = _get(url)
+    return _page_text(content_type, body, final)
+
+
+# Scheduled reads only. One answer per host for the life of the process (a weekly run).
+_ROBOTS: dict = {}
+ROBOTS_AGENT = "ReciterAI"
+
+
+def robots_allowed(url: str) -> bool:
+    """May our reader fetch ``url``? Missing robots.txt (404/410) allows; 401/403 or an
+    unreadable robots.txt disallows, so a failure never turns into reading a site
+    that may have said no."""
+    parts = urllib.parse.urlsplit(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    rp = _ROBOTS.get(origin)
+    if rp is None:
+        rp = urllib.robotparser.RobotFileParser()
+        try:
+            _, _, body = _get(f"{origin}/robots.txt", accepted=("text/plain", "text/html"))
+            rp.parse(body.splitlines())
+        except FetchRejected as exc:
+            if re.search(r"HTTP (404|410) ", str(exc)):
+                rp.parse([])
+            else:
+                rp.disallow_all = True
+        _ROBOTS[origin] = rp
+    return rp.can_fetch(ROBOTS_AGENT, url) and rp.can_fetch(_USER_AGENT, url)
+
+
+def crawl_delay(url: str) -> float:
+    """The host's robots.txt Crawl-delay for our reader, in seconds (0 if none)."""
+    robots_allowed(url)  # loads and caches the host's robots.txt
+    parts = urllib.parse.urlsplit(url)
+    rp = _ROBOTS.get(f"{parts.scheme}://{parts.netloc}")
+    try:
+        return float(rp.crawl_delay(ROBOTS_AGENT) or 0) if rp else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+_LINK_RE = re.compile(r"""<a\b[^>]*?href=["']([^"'#]+)["'][^>]*>(.*?)</a>""", re.IGNORECASE | re.DOTALL)
+
+
+def fetch_page(url: str):
+    """Scheduled read of a funder page: robots.txt obeyed on every hop, same guards as
+    ``fetch_page_text``. Returns (final_url, text, links) with links as
+    [(absolute https url, anchor text)]."""
+    final, content_type, body = _get(url, obey_robots=True)
+    text = _page_text(content_type, body, final)
+    links = []
+    if content_type == "text/html":
+        for href, label in _LINK_RE.findall(body):
+            link = urllib.parse.urljoin(final, html.unescape(href.strip()))
+            if link.startswith("https://"):
+                links.append((link, strip_html_text(label)))
+    return final, text, links
