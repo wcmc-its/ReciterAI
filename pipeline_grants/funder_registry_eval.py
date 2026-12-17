@@ -109,7 +109,10 @@ def main(argv=None) -> int:
         ps = pages[funder]
         if a.live_confirm:  # saved text stays as the pilot read it; only the links are live
             ps = [{**x, "links": (fetch(x["url"]) or {}).get("links", [])} for x in ps]
-        return funder, R.assess_funder(funder, ps, bedrock=br, fetch=fetch, today=a.today)
+        try:
+            return funder, R.assess_funder(funder, ps, bedrock=br, fetch=fetch, today=a.today)
+        except Exception as exc:  # noqa: BLE001 - scored as a miss
+            return funder, {"status": "failed", "programs": [], "drops": [f"read failed: {exc}"]}
 
     with ThreadPoolExecutor(6) as ex:
         results = dict(ex.map(one, pages))
