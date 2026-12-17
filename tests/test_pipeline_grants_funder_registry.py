@@ -127,7 +127,8 @@ def test_program_on_its_own_page_needs_no_second_read():
     br = FakeBedrock([("Delta Award", {"funder_status": "open_deadline", "programs": [
         prog("Delta Award", "open_deadline", "2027-03-09", "Letters of intent due March 9, 2027", page["url"])]})])
     res = R.assess_funder("Example Fund", [page], bedrock=br, fetch=lambda u: None, today=TODAY)
-    assert len(br.calls) == 1 and res["status"] == "open_deadline"
+    reads = [c for c in br.calls if "Programs to describe" not in c]
+    assert len(reads) == 1 and res["status"] == "open_deadline"
 
 
 def test_undated_programs_set_status_but_never_make_grants():
@@ -264,3 +265,87 @@ def test_failed_ai_read_writes_nothing_so_the_next_run_retries():
     s = R.run([{"funder": "Example Fund", "pages": [page["url"]]}], apply=True, client=client, bedrock=Down(),
               fetch=lambda u: page, score={}, today=TODAY)
     assert s["failed"] == 1 and s["read"] == 0 and client.puts == []
+
+
+RICH = {"url": "https://fund.example.org/delta/", "links": [], "text": (
+    "Delta Award. Letters of intent due March 9, 2027. The Delta Award supports basic research in "
+    "immunology and microbiology. Applicants must hold a faculty appointment at a US institution. "
+    "Awards are $300,000 over three years." + PAD)}
+DELTA_READ = {"funder_status": "open_deadline", "programs": [
+    prog("Delta Award", "open_deadline", "2027-03-09", "Letters of intent due March 9, 2027", RICH["url"])]}
+
+
+def _described(desc, page=RICH):
+    br = FakeBedrock([("Programs to describe", {"programs": [{"title": "Delta Award", **desc}]}),
+                      ("Delta Award", DELTA_READ)])
+    return R.assess_funder("Example Fund", [page], bedrock=br, fetch=lambda u: page, today=TODAY)
+
+
+def test_description_comes_from_passages_found_on_the_page():
+    res = _described({
+        "about": ["The Delta Award supports basic research in immunology and microbiology.",
+                  "It also funds work on rare cancers."],  # second one is not on the page
+        "who": ["Applicants must hold a faculty appointment at a US institution."],
+        "award": "Awards are $300,000 over three years.", "applicants": ["faculty"], "offer": "research_funding"})
+    p = res["programs"][0]
+    assert p["about"] == ["The Delta Award supports basic research in immunology and microbiology."]
+    opp = R.plan_grants(res, [], TODAY)[0][1]
+    assert opp.synopsis == ("Delta Award. Example Fund. The Delta Award supports basic research in immunology and microbiology."
+                            "\n\nAward: Awards are $300,000 over three years.")
+    assert opp.eligibility_raw == "Applicants must hold a faculty appointment at a US institution."
+    assert opp.award_ceiling == 300000
+
+
+def test_program_with_no_usable_description_keeps_the_title_only_text():
+    res = _described({"about": ["Made up by the reader."], "who": [], "award": "", "offer": "research_funding"})
+    assert res["programs"][0]["about"] == [] and any("title only" in d for d in res["drops"])
+    assert R.plan_grants(res, [], TODAY)[0][1].synopsis.startswith("Delta Award. Example Fund.")
+
+
+@pytest.mark.parametrize("desc, reason", [
+    ({"offer": "job"}, "not a grant (job)"),
+    ({"offer": "in_kind"}, "not a grant (in_kind)"),
+    ({"offer": "contest"}, "not a grant (contest)"),
+    ({"applicants": ["medical_student"], "who": ["Applicants must hold a faculty appointment at a US institution."]},
+     "students only"),
+    ({"closed_group": True, "who": ["Applicants must hold a faculty appointment at a US institution."]},
+     "past awardees or members only"),
+])
+def test_programs_not_for_faculty_are_left_out_by_rule(desc, reason):
+    res = _described(desc)
+    assert res["programs"][0]["left_out"] == reason
+    assert res["status"] == "open_deadline"  # the funder is still open; this program just makes no grant
+    assert R.plan_grants(res, [], TODAY) == []
+
+
+def test_who_may_apply_rule_needs_a_passage_from_the_page():
+    res = _described({"applicants": ["medical_student"], "who": ["Open to medical students only."]})
+    assert res["programs"][0]["left_out"] == "" and len(R.plan_grants(res, [], TODAY)) == 1
+
+
+def test_students_and_postdocs_together_are_kept():
+    res = _described({"applicants": ["graduate_student", "postdoc"],
+                      "who": ["Applicants must hold a faculty appointment at a US institution."]})
+    assert res["programs"][0]["left_out"] == ""
+
+
+def test_failed_describe_read_fails_the_funder():
+    class DescribeDown(FakeBedrock):
+        def call_json(self, model, messages, system=None, **kw):
+            if "Programs to describe" in messages[0]["content"]:
+                raise RuntimeError("ServiceUnavailable")
+            return super().call_json(model, messages, system, **kw)
+
+    client = FakeDynamo()
+    s = R.run([{"funder": "Example Fund", "pages": [RICH["url"]]}], apply=True, client=client,
+              bedrock=DescribeDown([("Delta Award", DELTA_READ)]), fetch=lambda u: RICH, score={}, today=TODAY)
+    assert s["failed"] == 1 and client.puts == []
+
+
+def test_award_ceiling_trusts_one_plain_figure_only():
+    assert R.award_ceiling("Awards are $300,000 over three years.") == 300000
+    assert R.award_ceiling("$10\u201320,000 maximum") is None      # a range, not $10
+    assert R.award_ceiling("Typical awards: $1m\u2013$1.3m over 3 years") is None
+    assert R.award_ceiling("Up to $100,000 annually ($200,000 total)") is None
+    assert R.award_ceiling("a $50 gift card") is None
+    assert R.award_ceiling("") is None
