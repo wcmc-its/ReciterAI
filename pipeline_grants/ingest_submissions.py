@@ -472,14 +472,19 @@ def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to
     scorer = dict(taxonomy=taxonomy, taxonomy_version=taxonomy_version,
                   int_to_id=int_to_id, id_to_int=id_to_int)
     details = sub.get("details") or {}
-    if _text(details.get("title")):
+
+    def from_email():
         return _process_details(sub, details, corpus=corpus, score=score, bedrock=bedrock, **scorer)
+
+    described = bool(_text(details.get("title")))
+    if described and details.get("page_first") is not True:
+        return from_email()
 
     url = sub["url"]
     try:
         text = fetch_page_text(url)
     except FetchRejected as exc:
-        return _rejected(str(exc))
+        return from_email() if described else _rejected(str(exc))
 
     programs = extract_programs(text, url, bedrock)
     if not programs:

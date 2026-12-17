@@ -306,6 +306,14 @@ def test_unreadable_page_keeps_the_grant(monkeypatch):
     assert out["items"][0]["synopsis"]["S"] == "Acme Scholars Program."
 
 
+def test_page_first_uses_the_email_only_when_the_page_is_unreadable(monkeypatch):
+    d = _details(title="Awards for Widgets", internal_deadline="", page_first=True)
+    page = [{"title": "Widget Prize One", "synopsis": "s"}, {"title": "Widget Grant Two", "synopsis": "s"}]
+    assert len(_run(monkeypatch, d, page=page)["produced"]) == 2
+    out = _run(monkeypatch, d)
+    assert out["produced"][0].startswith("manual_url:awards-for-widgets") and out["items"][0]["due_date"]["S"] == "2027-03-01"
+
+
 def test_page_fills_blanks_and_email_deadline_wins(monkeypatch):
     page = [{"title": "Other Award", "synopsis": "no"},
             {"title": "The Acme Scholars Award", "synopsis": "From the page.", "due_date": "2027-09-09"}]

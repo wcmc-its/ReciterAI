@@ -62,9 +62,10 @@ map on the queue item. Items without it behave exactly as above.
 | `internal_deadline`, `sponsor_deadline` | `YYYY-MM-DD`, or empty |
 | `shared_with_ithaca` | true, false, or null when not stated |
 | `anticipated` | true stores the grant as `forecasted` |
+| `page_first` | true for a weekly-digest link. The page is read as if there were no `details`; the email is used only when the page cannot be read |
 | `wcm_page` | The program's page on the WCM funding site; the best key for finding last year's row |
 
-- One submission is one program. The page is fetched only to fill blanks, and an unreadable
+- Without `page_first`, one submission is one program. The page is fetched only to fill blanks, and an unreadable
   page no longer loses the grant. Email deadlines beat page deadlines.
 - The program is matched to a held row by program page, then title, then title without filler
   words (`find_held`). The match must be the only one; when unsure it adds a grant. What happens next depends on that row:
