@@ -74,8 +74,10 @@ def strip_html_text(body: str) -> str:
 def _get(url: str, *, accepted=_ACCEPTED_TYPES, obey_robots: bool = False):
     """Guarded GET -> (final_url, content_type, body). Every redirect hop is re-validated,
     and with ``obey_robots`` each hop must also be allowed by its host's robots.txt."""
-    current = url.strip()
+    current = url
     for _ in range(MAX_REDIRECTS + 1):
+        # Links in the wild hold raw spaces and accents; urllib raises on both.
+        current = urllib.parse.quote(current.strip(), safe="%/:=&?~#+!$,;'@()*[]")
         _require_public_https(current)
         if obey_robots and not robots_allowed(current):
             raise FetchRejected("robots_disallowed", current)
