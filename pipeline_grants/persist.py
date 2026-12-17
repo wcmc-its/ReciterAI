@@ -109,7 +109,10 @@ def build_grant_item(opp, dense_scores: dict, *, taxonomy_version: str, judge: d
 # structured eligibility (#290) rides this list: it is backfilled onto the corpus by
 # backfill_eligibility.py and a plain re-ingest whose judge fail-opens omits the field entirely — so
 # without preserving it here, put_grants would silently drop a backfilled map on the next nightly.
-PRESERVED_ATTRS = ("match_dsl", "match_query", "match_rel", "eligibility")
+# The wcm_* attributes come from WCM's funding emails (ingest_submissions.wcm_attrs); no sweep knows them.
+PRESERVED_ATTRS = ("match_dsl", "match_query", "match_rel", "eligibility",
+                   "wcm_internal_deadline", "wcm_sponsor_deadline", "wcm_application_limit",
+                   "wcm_shared_with_ithaca", "wcm_page")
 
 
 def fetch_preserved_attrs(client, keys: list, table_name: str = TABLE_NAME) -> dict:
