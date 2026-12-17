@@ -185,13 +185,10 @@ def funder_status(read_status: str, programs: list) -> str:
 # ---------------------------------------------------------------------------
 
 def read_pages(funder: str, pages: list, bedrock, today: str, note: str = "") -> dict:
-    try:
-        return bedrock.call_json(
-            model=SONNET_MODEL, system=STATUS_PROMPT % today + note, max_tokens=12000,
-            messages=[{"role": "user", "content": f"Funder: {funder}\n\n{body(pages)}"}])
-    except Exception as exc:  # noqa: BLE001 - one funder's failure is that funder's 'unknown'
-        log.warning("read failed for %s: %s", funder, exc)
-        return {"funder_status": "unknown", "programs": [], "error": str(exc)[:200]}
+    """One AI read. A failed call raises: ``run`` must not record the funder as read."""
+    return bedrock.call_json(
+        model=SONNET_MODEL, system=STATUS_PROMPT % today + note, max_tokens=12000,
+        messages=[{"role": "user", "content": f"Funder: {funder}\n\n{body(pages)}"}])
 
 
 def confirm(funder: str, prog: dict, candidates: list, fetch, bedrock, today: str):
@@ -358,7 +355,7 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
         int_to_id, id_to_int = scoring.build_index(taxonomy)
         scorer = dict(taxonomy=taxonomy, taxonomy_version=taxonomy.get("taxonomy_version", "taxonomy_v2"),
                       int_to_id=int_to_id, id_to_int=id_to_int)
-    summary = {"funders": len(registry), "unchanged": 0, "unreadable": 0, "read": 0,
+    summary = {"funders": len(registry), "unchanged": 0, "unreadable": 0, "failed": 0, "read": 0,
                "new": 0, "replace": 0, "update": 0, "same": 0, "dropped_by_judge": 0, "dry_run": not apply}
     results = []
     for entry in registry:
@@ -372,8 +369,14 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
         if all(hashes.get(u) == h for u, h in new_hashes.items()):
             summary["unchanged"] += 1
             continue
+        try:
+            result = assess_funder(entry["funder"], pages, bedrock=bedrock, fetch=fetch, today=today)
+        except Exception as exc:  # noqa: BLE001 - one funder's failure must not stop the rest
+            # Nothing is written, hashes included, so the next run reads this funder again.
+            summary["failed"] += 1
+            log.warning("FAILED %s: %s", entry["funder"], exc)
+            continue
         summary["read"] += 1
-        result = assess_funder(entry["funder"], pages, bedrock=bedrock, fetch=fetch, today=today)
         actions = plan_grants(result, corpus, today)
         results.append({**result, "actions": [a[0] for a in actions]})
         log.info("%s: %s, %d program(s), actions %s, drops %s", entry["funder"], result["status"],

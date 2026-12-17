@@ -251,3 +251,16 @@ def test_fetcher_honours_a_longer_crawl_delay():
     f = R.Fetcher(fetch=lambda u: (u, "t", []), delay=1.0, sleep=sleeps.append, host_delay=lambda u: 10)
     f("https://a.org/1"); f("https://a.org/2")
     assert len(sleeps) == 1 and sleeps[0] > 9
+
+
+def test_failed_ai_read_writes_nothing_so_the_next_run_retries():
+    page = {"url": "https://fund.example.org/delta/", "text": "Delta Award due March 9, 2027." + PAD, "links": []}
+
+    class Down:
+        def call_json(self, **kw):
+            raise RuntimeError("ServiceUnavailable")
+
+    client = FakeDynamo()
+    s = R.run([{"funder": "Example Fund", "pages": [page["url"]]}], apply=True, client=client, bedrock=Down(),
+              fetch=lambda u: page, score={}, today=TODAY)
+    assert s["failed"] == 1 and s["read"] == 0 and client.puts == []
