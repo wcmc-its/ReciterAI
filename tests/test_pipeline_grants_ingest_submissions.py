@@ -46,13 +46,13 @@ def _scoring_stub(**kwargs):
     return {"skin_cancer": {"score": 0.9, "rationale": "dermatology research"}}
 
 
-def _process(monkeypatch, corpus_titles):
+def _process(monkeypatch, corpus):
     monkeypatch.setattr(mod, "fetch_page_text", lambda url: "Research grants page text " * 40)
     monkeypatch.setattr(mod.scoring, "score_grant_text", lambda **kw: _scoring_stub(**kw))
     return mod.process_submission(
         {"sk": "2026-07-06T12:00:00.000Z#ab12cd34", "url": URL},
         bedrock=_FakeBedrock(), taxonomy={}, taxonomy_version="taxonomy_v2",
-        int_to_id={}, id_to_int={}, corpus_titles=corpus_titles,
+        int_to_id={}, id_to_int={}, corpus=corpus,
     )
 
 
@@ -80,8 +80,8 @@ def test_build_opportunity_coerces_amounts_and_dates():
 
 
 def test_process_submission_keeps_research_drops_travel_expired_and_dup(monkeypatch):
-    corpus = {mod.title_tokens("The Hartwell Individual Biomedical Research Award"):
-              "wcm_curated:hartwell-abc123"}
+    corpus = [mod.corpus_record(title="The Hartwell Individual Biomedical Research Award",
+                                opportunity_id="wcm_curated:hartwell-abc123", source="wcm_curated")]
     outcome = _process(monkeypatch, corpus)
     assert outcome["status"] == "processed"
     # 4 extracted: travel (judge), expired (gate), Hartwell (token-identical dup) drop
@@ -92,7 +92,8 @@ def test_process_submission_keeps_research_drops_travel_expired_and_dup(monkeypa
     assert item["source"]["S"] == "manual_url"
     assert item["is_research"]["BOOL"] is True
     # the kept program now guards the rest of the run against re-submission
-    assert corpus[mod.title_tokens("Todd Nagel Memorial Research Grant Award")] == outcome["produced"][0]
+    assert corpus[-1]["title"] == "Todd Nagel Memorial Research Grant Award"
+    assert corpus[-1]["opportunity_id"] == outcome["produced"][0]
 
 
 def test_process_submission_rejects_when_nothing_survives(monkeypatch):
@@ -103,7 +104,7 @@ def test_process_submission_rejects_when_nothing_survives(monkeypatch):
     )
     outcome = mod.process_submission(
         {"sk": "s", "url": URL}, bedrock=None, taxonomy={}, taxonomy_version="v",
-        int_to_id={}, id_to_int={}, corpus_titles={},
+        int_to_id={}, id_to_int={}, corpus=[],
     )
     assert outcome["status"] == "rejected"
     assert "expired deadline" in outcome["reject_reason"]
@@ -116,7 +117,7 @@ def test_process_submission_rejects_on_guarded_fetch_failure(monkeypatch):
     monkeypatch.setattr(mod, "fetch_page_text", blocked)
     outcome = mod.process_submission(
         {"sk": "s", "url": "https://internal.example.org"}, bedrock=None, taxonomy={},
-        taxonomy_version="v", int_to_id={}, id_to_int={}, corpus_titles={},
+        taxonomy_version="v", int_to_id={}, id_to_int={}, corpus=[],
     )
     assert outcome["status"] == "rejected"
     assert "ssrf_blocked" in outcome["reject_reason"]
@@ -164,7 +165,7 @@ def test_drain_skips_submission_suppressed_after_listing(monkeypatch):
         {"sk": "sk-suppressed", "url": "https://a.org", "note": "", "submitted_by": ""},
         {"sk": "sk-live", "url": "https://b.org", "note": "", "submitted_by": ""},
     ])
-    monkeypatch.setattr(mod, "load_corpus_title_index", lambda client: {})
+    monkeypatch.setattr(mod, "load_corpus", lambda client: [])
     statuses = {"sk-suppressed": "suppressed", "sk-live": "pending"}
     monkeypatch.setattr(mod, "get_submission_status", lambda client, sk: statuses[sk])
 
@@ -253,3 +254,211 @@ def test_cleanup_suppressed_skips_already_cleaned():
     summary = mod.cleanup_suppressed(client, apply=True)
     assert summary["grant_items_deleted"] == 0 and summary["with_produced"] == 0
     assert client.deleted == [] and client.updated == []
+
+
+# --- submissions with ``details`` (built from a WCM funding email) ---
+WCM = "https://research.weill.cornell.edu/funding/funding-opportunities/"
+TODAY = "2026-12-17"
+
+
+def _details(**over):
+    return {"title": "Acme Scholars Program", "sponsor": "", "description": "Funds early research.",
+            "eligibility": "Assistant professors.", "budget": "$100,000 per year", "limit": "1 application",
+            "shared_with_ithaca": False, "internal_deadline": "2027-01-13",
+            "sponsor_deadline": "2027-03-01", "anticipated": False, "wcm_page": "", **over}
+
+
+def _held(**over):
+    return mod.corpus_record(**{"opportunity_id": "wcm_curated:acme", "source": "wcm_curated",
+                                "title": "Acme Scholars Program", **over})
+
+
+def _run(monkeypatch, details, corpus=None, url="https://acme.org/scholars", page=None, score=True):
+    def fetch(_url):
+        if page is None:
+            raise FetchRejected("fetch_failed", "HTTP 403")
+        return "page"
+    monkeypatch.setattr(mod, "now_iso", lambda: TODAY + "T12:00:00Z")
+    monkeypatch.setattr(mod, "fetch_page_text", fetch)
+    monkeypatch.setattr(mod, "extract_programs", lambda *a: page)
+    monkeypatch.setattr(mod.scoring, "score_grant_text", lambda **kw: _scoring_stub(**kw))
+    return mod.process_submission(
+        {"sk": "s", "url": url, "details": details}, bedrock=_FakeBedrock(), taxonomy={},
+        taxonomy_version="v", int_to_id={}, id_to_int={}, corpus=[] if corpus is None else corpus, score=score)
+
+
+def test_details_build_the_grant_without_the_page(monkeypatch):
+    def no_fetch(*a):
+        raise AssertionError("a complete email needs no fetch")
+    monkeypatch.setattr(mod, "_page_program", no_fetch)
+    item = _run(monkeypatch, _details())["items"][0]
+    assert item["due_date"]["S"] == "2027-03-01" and item["status"]["S"] == "open"
+    assert item["award_ceiling"]["N"] == "100000" and "Award: $100,000 per year" in item["synopsis"]["S"]
+    assert item["wcm_internal_deadline"] == {"S": "2027-01-13"}
+    assert item["wcm_application_limit"] == {"S": "1 application"}
+    assert item["wcm_shared_with_ithaca"] == {"BOOL": False}
+    assert item["wcm_page"] == {"NULL": True}     # written even when unknown: see PRESERVED_ATTRS
+
+
+def test_unreadable_page_keeps_the_grant(monkeypatch):
+    out = _run(monkeypatch, _details(description="", eligibility="", budget=""))
+    assert out["status"] == "processed"
+    assert out["items"][0]["synopsis"]["S"] == "Acme Scholars Program."
+
+
+def test_page_first_uses_the_email_only_when_the_page_is_unreadable(monkeypatch):
+    d = _details(title="Awards for Widgets", internal_deadline="", page_first=True)
+    page = [{"title": "Widget Prize One", "synopsis": "s"}, {"title": "Widget Grant Two", "synopsis": "s"}]
+    assert len(_run(monkeypatch, d, page=page)["produced"]) == 2
+    out = _run(monkeypatch, d)
+    assert out["produced"][0].startswith("manual_url:awards-for-widgets") and out["items"][0]["due_date"]["S"] == "2027-03-01"
+
+
+def test_page_fills_blanks_and_email_deadline_wins(monkeypatch):
+    page = [{"title": "Other Award", "synopsis": "no"},
+            {"title": "The Acme Scholars Award", "synopsis": "From the page.", "due_date": "2027-09-09"}]
+    item = _run(monkeypatch, _details(description=""), page=page)["items"][0]
+    assert item["synopsis"]["S"].startswith("From the page.") and item["due_date"]["S"] == "2027-03-01"
+    # last round's date still on the page is not this round's
+    page[1]["due_date"] = "2026-03-01"
+    assert _run(monkeypatch, _details(sponsor_deadline=""), page=page)["status"] == "processed"
+    item = _run(monkeypatch, _details(sponsor_deadline="", budget=""), page=page)["items"][0]
+    assert item["due_date"]["S"] == ""
+
+
+def test_anticipated_is_forecasted_and_passed_wcm_deadline_is_rejected(monkeypatch):
+    assert _run(monkeypatch, _details(anticipated=True))["items"][0]["status"]["S"] == "forecasted"
+    out = _run(monkeypatch, _details(internal_deadline="2026-12-16"))
+    assert out["status"] == "rejected" and "expired deadline 2026-12-16" in out["reject_reason"]
+    # today is still open; a sponsor deadline before WCM's own is dropped, not trusted
+    out = _run(monkeypatch, _details(internal_deadline=TODAY, sponsor_deadline="2026-01-01"))
+    assert out["items"][0]["due_date"]["S"] == "" and out["items"][0]["wcm_sponsor_deadline"] == {"NULL": True}
+
+
+def test_returning_program_updates_its_stale_row_in_place(monkeypatch):
+    for held in (_held(), _held(due_date="2026-02-01"), _held(due_date="2027-02-01", wcm_internal_deadline="2026-11-01")):
+        corpus = [held]
+        out = _run(monkeypatch, _details(), corpus)
+        assert out["produced"] == ["wcm_curated:acme"]
+        assert out["items"][0]["PK"]["S"] == "GRANT#wcm_curated:acme" and out["items"][0]["source"]["S"] == "wcm_curated"
+        assert len(corpus) == 1 and corpus[0]["wcm_internal_deadline"] == "2027-01-13"
+        # the same round again in the same run is a duplicate
+        assert "duplicate of wcm_curated:acme" in _run(monkeypatch, _details(), corpus)["reject_reason"]
+
+
+def test_update_keeps_held_text_the_email_lacks(monkeypatch):
+    corpus = [_held(synopsis="Held synopsis.", sponsor="Acme Foundation")]
+    item = _run(monkeypatch, _details(description=""), corpus)["items"][0]
+    assert item["synopsis"]["S"].startswith("Held synopsis.") and item["sponsor"]["S"] == "Acme Foundation"
+
+
+def test_current_row_takes_the_wcm_deadline_only(monkeypatch):
+    grants_gov = _held(opportunity_id="grants_gov:1", source="grants_gov", due_date="2029-05-25")
+    for held in (grants_gov, _held(opportunity_id="grants_gov:1", source="grants_gov")):   # dated; rolling
+        out = _run(monkeypatch, _details(), [held])
+        assert (out["status"], out["produced"], out["items"]) == ("processed", [], [])
+        oid, attrs = out["wcm_update"]
+        assert oid == "grants_gov:1" and attrs["wcm_internal_deadline"] == {"S": "2027-01-13"}
+        assert "due_date" not in attrs and "status" not in attrs   # the daily sweep owns those
+    # WCM's deadline passing does not close a grants.gov notice: next round annotates it again
+    held = _held(opportunity_id="grants_gov:1", source="grants_gov", due_date="2029-05-25", wcm_internal_deadline="2026-01-01")
+    assert _run(monkeypatch, _details(limit=""), [held])["wcm_update"][1]["wcm_application_limit"] == {"NULL": True}
+
+
+def test_extended_deadline_reaches_a_current_row_without_erasing_the_limit(monkeypatch):
+    corpus = [_held(wcm_internal_deadline="2027-01-04", due_date="2027-02-01")]
+    _, attrs = _run(monkeypatch, _details(limit=""), corpus)["wcm_update"]
+    assert attrs["wcm_internal_deadline"] == {"S": "2027-01-13"} and attrs["due_date"] == {"S": "2027-03-01"}
+    assert "wcm_application_limit" not in attrs
+    assert corpus[0]["wcm_internal_deadline"] == "2027-01-13"
+
+
+def test_closed_grants_gov_notice_is_not_reused(monkeypatch):
+    held = _held(opportunity_id="grants_gov:1", source="grants_gov", due_date="2026-01-01")
+    out = _run(monkeypatch, _details(), [held])
+    assert out["produced"][0].startswith("manual_url:acme-scholars")
+
+
+def test_undated_email_never_replaces_an_undated_row(monkeypatch):
+    out = _run(monkeypatch, _details(internal_deadline="", sponsor_deadline=""), [_held()])
+    assert "duplicate" in out["reject_reason"]
+
+
+def _find(corpus, title, urls=(), sponsor=""):
+    rec = mod.find_held(corpus, title=title, sponsor=sponsor, urls=list(urls), today=TODAY, incoming_dated=True)
+    return rec and rec["opportunity_id"]
+
+
+def test_find_held_evidence_order():
+    by_page = _held(opportunity_id="p", title="Acme Foundation - Acme Fellows", source_url=WCM + "acme-fellows")
+    assert _find([by_page], "Acme Senior Fellows 2027", [WCM + "acme-fellows"]) == "p"
+    # the general WCM list, and a funder page shared by several awards, identify nothing
+    assert _find([_held(title="X", source_url=WCM + "wcm-funding-database")], "Y", [WCM + "wcm-funding-database?f=1"]) is None
+    assert _find([_held(title="X", source_url="https://acme.org/apply")], "Y", ["https://acme.org/apply"]) is None
+    # generic words are ignored, but an ambiguous or one-word match updates nothing
+    assert _find([_held(title="Acme Scholars Awards")], "Acme Foundation Scholars Program") == "wcm_curated:acme"
+    assert _find([_held(title="Acme Scholars Awards"), _held(title="Acme Scholars Grant")], "Acme Foundation Scholars") is None
+    assert _find([_held(title="Acme Award")], "Acme Grant Program") is None
+    assert _find([_held(title="Centers for X (P30)")], "NIH: Centers for X (P30)") == "wcm_curated:acme"
+    # same title, different funder
+    assert _find([_held(title="Young Investigator Award", sponsor="Beta Society")], "Young Investigator Award", sponsor="Acme Fund") is None
+
+
+def test_find_held_keeps_different_programs_apart():
+    # real pairs from the review: one funder's two programs, and one title at several funders
+    assert _find([_held(title="St. Baldrick's Fellowship Award")], "St. Baldrick's Foundation: Research Grants") is None
+    held = [_held(title="Acme Scholars", source_url=WCM + "acme-a")]
+    assert _find(held, "Acme Scholars", [WCM + "acme-2027"]) == "wcm_curated:acme"   # same title, new page
+    assert _find(held, "Acme Scholars Award", [WCM + "acme-b"]) is None              # reworded and a new page
+    many = [_held(title="Postdoctoral Fellowships", sponsor=f"American {x} Society") for x in ("Cancer", "Heart")]
+    assert _find(many, "Postdoctoral Fellowships") is None
+    assert _find(many[:1], "Postdoctoral Fellowships", sponsor="American Heart Association") is None
+    assert _find(many, "Postdoctoral Fellowships", sponsor="American Cancer Society") == "wcm_curated:acme"
+
+
+def test_agency_prefix_submitted_twice_is_one_grant(monkeypatch):
+    corpus = []
+    d = _details(title="NIH: Widget Biology Centers (P50)")
+    assert _run(monkeypatch, d, corpus)["status"] == "processed"
+    assert "duplicate" in _run(monkeypatch, d, corpus, url="https://other.org/x")["reject_reason"]
+
+
+def test_next_years_round_clears_last_years_limit(monkeypatch):
+    held = _held(wcm_internal_deadline="2026-12-20", due_date="2027-01-05")
+    _, attrs = _run(monkeypatch, _details(internal_deadline="2027-12-01", sponsor_deadline="", limit=""), [held])["wcm_update"]
+    assert attrs["wcm_application_limit"] == {"NULL": True}
+    assert attrs["due_date"] == {"S": ""} and held["due_date"] == ""   # before WCM's deadline: last round's
+
+
+def test_sponsor_date_alone_does_not_reopen_a_closed_round(monkeypatch):
+    held = _held(wcm_internal_deadline="2026-12-01", due_date="2027-02-01")
+    d = _details(internal_deadline="", sponsor_deadline="2027-02-01")
+    assert "duplicate" in _run(monkeypatch, d, [held])["reject_reason"]
+    assert _run(monkeypatch, {**d, "sponsor_deadline": "2027-11-01"}, [held])["produced"] == ["wcm_curated:acme"]
+
+
+def test_page_about_another_program_is_ignored(monkeypatch):
+    page = [{"title": "Totally Different Prize", "synopsis": "Wrong.", "due_date": "2020-01-01"}]
+    item = _run(monkeypatch, _details(description="", internal_deadline="", sponsor_deadline=""), page=page)["items"][0]
+    assert "Wrong." not in item["synopsis"]["S"]
+
+
+def test_sole_amount():
+    assert mod._sole_amount("Up to $1.5 million over 3 years") == 1500000
+    assert mod._sole_amount("$250K-$350K for 2 years") is None
+    assert mod._sole_amount("125% of the NIH level") is None
+
+
+def test_list_pending_reads_details_and_old_items():
+    details = {"M": {"title": {"S": "T"}, "shared_with_ithaca": {"BOOL": True}, "limit": {"NULL": True}}}
+    client = _CleanupClient([{"SK": {"S": "a"}, "details": details}, {"SK": {"S": "b"}}, {"SK": {"S": "c"}, "details": {"NULL": True}}])
+    assert [p["details"] for p in mod.list_pending(client)] == [
+        {"title": "T", "shared_with_ithaca": True, "limit": None}, None, None]
+
+
+def test_apply_wcm_update_touches_only_named_attributes():
+    client = _CleanupClient([])
+    mod.apply_wcm_update(client, "grants_gov:1", {"status": {"S": "open"}})
+    kw = client.updated[0]
+    assert kw["Key"]["PK"] == {"S": "GRANT#grants_gov:1"} and kw["UpdateExpression"] == "SET #status = :status"
+    assert kw["ConditionExpression"] == "attribute_exists(PK)"

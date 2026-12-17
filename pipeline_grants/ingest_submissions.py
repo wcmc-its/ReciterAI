@@ -17,6 +17,12 @@ prize/lectureship pages legitimately, and ``prestige_item_attrs``'s
 ``is_honorific`` marks those downstream — but the LLM judge still drops
 non-research programs, with its reason surfaced.
 
+Submissions with ``details``: SPS's funding-email importer already knows the title,
+deadlines and limits, so it sends them in an optional ``details`` map and the page is
+fetched only to fill blanks (see ``_process_details``). Such a submission may also
+UPDATE a grant we hold: a program that returns each year is otherwise rejected as a
+duplicate of its own expired row.
+
 Suppressed submissions: the SPS intake subtab can mark a submission
 ``status='suppressed'`` (operator retract). The drain only lists ``pending``
 items AND re-reads each submission's live status right before spending on it,
@@ -35,9 +41,12 @@ import hashlib
 import logging
 import re
 import urllib.parse
+from datetime import date
+
+from boto3.dynamodb.types import TypeDeserializer
 
 from pipeline_grants import scoring
-from pipeline_grants.dedupe import delete_grant_items
+from pipeline_grants.dedupe import delete_grant_items, norm_tokens
 from pipeline_grants.denoise import judge_opportunity
 from pipeline_grants.models import Opportunity, make_opportunity_id
 from pipeline_grants.persist import build_grant_item, put_grants
@@ -102,7 +111,13 @@ def _amount(value):
 
 def _iso_date(value) -> str:
     value = (value or "").strip() if isinstance(value, str) else ""
-    return value if _ISO_DATE_RE.match(value) else ""
+    if not _ISO_DATE_RE.match(value):
+        return ""
+    try:
+        date.fromisoformat(value)
+    except ValueError:  # 2027-02-30
+        return ""
+    return value
 
 
 def build_opportunity(program: dict, *, url: str, ingested_at: str) -> Opportunity:
@@ -139,22 +154,109 @@ def title_tokens(title: str) -> frozenset:
     return frozenset(re.findall(r"[a-z0-9]+", (title or "").lower())) - _STOPWORDS
 
 
-def load_corpus_title_index(client, table_name: str = TABLE_NAME) -> dict:
-    """{title_tokens: opportunity_id} over every GRANT# item (paged scan)."""
-    index = {}
+# One program per page on these two sites, so the link alone identifies the program.
+# A funder's own page is NOT safe here: one page often describes several awards.
+_PROGRAM_PAGE_RE = re.compile(
+    r"(?:research\.weill\.cornell\.edu/\S*?funding-opportunities/(?!wcm-funding-database)"
+    r"|grants\.gov/search-results-detail/)([^/?#\s]+)", re.IGNORECASE)
+
+
+def _program_page(url: str) -> str:
+    m = _PROGRAM_PAGE_RE.search(url or "")
+    return m.group(1).lower() if m else ""
+
+
+# "NIH: Centers for X" in an email is "Centers for X" on grants.gov.
+_AGENCY_PREFIX_RE = re.compile(r"^(?:National Institutes of Health \(NIH\)|NIH|NSF|CDC)\s*[:\u2013-]\s*")
+# Words that vary between two names for ONE program. "research" and "fellowship" are not here:
+# a funder's research grant and its fellowship are different programs.
+_FILLER = frozenset("award awards grant grants program programs foundation fund".split())
+# Words many funders share. A title made only of these needs the funder to agree as well.
+_COMMON = _FILLER | frozenset(
+    "research fellowship fellowships fellow fellows scholar scholars scholarship postdoctoral predoctoral "
+    "doctoral young new early senior junior career development investigator investigators faculty scientist "
+    "scientists medical clinical biomedical science sciences health cancer pilot seed project projects "
+    "innovation innovative training independent independence exceptional annual s".split())
+
+
+def match_tokens(title: str) -> frozenset:
+    return title_tokens(_AGENCY_PREFIX_RE.sub("", title or ""))
+
+
+_CORPUS_FIELDS = ("opportunity_id", "source", "source_url", "title", "sponsor", "synopsis",
+                  "eligibility_raw", "due_date", "wcm_internal_deadline", "wcm_page")
+
+
+def corpus_record(**fields) -> dict:
+    """One held grant, reduced to what matching and updating need."""
+    rec = {name: fields.get(name) or "" for name in _CORPUS_FIELDS}
+    rec["tokens"] = title_tokens(rec["title"])
+    rec["match"] = match_tokens(rec["title"])
+    rec["pages"] = {_program_page(rec["source_url"]), _program_page(rec["wcm_page"])} - {""}
+    return rec
+
+
+def load_corpus(client, table_name: str = TABLE_NAME) -> list:
+    """A ``corpus_record`` for every GRANT# item (paged scan)."""
+    names = {f"#f{i}": name for i, name in enumerate(_CORPUS_FIELDS)}
+    corpus = []
     paginator = client.get_paginator("scan")
     for page in paginator.paginate(
         TableName=table_name,
         FilterExpression="begins_with(PK, :g)",
         ExpressionAttributeValues={":g": {"S": "GRANT#"}},
-        ProjectionExpression="#oid, #t",
-        ExpressionAttributeNames={"#oid": "opportunity_id", "#t": "title"},
+        ProjectionExpression=", ".join(names),
+        ExpressionAttributeNames=names,
     ):
         for item in page.get("Items", []):
-            tokens = title_tokens(item.get("title", {}).get("S", ""))
-            if tokens:
-                index.setdefault(tokens, item.get("opportunity_id", {}).get("S", ""))
-    return index
+            corpus.append(corpus_record(**{n: item.get(n, {}).get("S", "") for n in _CORPUS_FIELDS}))
+    return corpus
+
+
+def is_stale(rec: dict, today: str, *, incoming_dated: bool) -> bool:
+    """Can a new round replace this row? Yes once its deadline passed, or when it never had
+    one and the new round does. A grants.gov row follows its own date only: WCM's deadline
+    passing does not close the notice, and no date there means open all year."""
+    if rec["source"] == "grants_gov":
+        return bool(rec["due_date"]) and rec["due_date"] < today
+    deadline = rec["wcm_internal_deadline"] or rec["due_date"]
+    return deadline < today if deadline else incoming_dated
+
+
+def find_held(corpus: list, *, title: str, sponsor: str, urls: list, today: str,
+              incoming_dated: bool):
+    """The held row for the same program, or None. Strongest evidence first: the same
+    program page, the same title, then the same title without filler words. A current row
+    beats a stale one, and the match must be the only one: updating the wrong grant is
+    worse than keeping two."""
+    pages = {_program_page(u) for u in urls} - {""}
+    tokens, funder = match_tokens(title), norm_tokens(sponsor)
+
+    def funder_fits(rec):
+        held_funder = norm_tokens(rec["sponsor"])
+        return bool(tokens - _COMMON) or bool(
+            funder and held_funder and (funder <= held_funder or held_funder <= funder))
+
+    tiers = (
+        [r for r in corpus if pages & r["pages"]],
+        [r for r in corpus if tokens and r["match"] == tokens and funder_fits(r)],
+        [r for r in corpus if len(tokens - _FILLER) > 1
+         and r["match"] - _FILLER == tokens - _FILLER and funder_fits(r)
+         # WCM can give one program a new page each year, so this only vetoes a reworded title.
+         and not (pages and r["pages"])],
+    )
+    for rows in tiers:
+        rows = [r for r in rows if not is_stale(r, today, incoming_dated=incoming_dated)] or rows
+        if len(rows) == 1:
+            return rows[0]
+    return None
+
+
+def _days_between(a: str, b: str) -> int:
+    return abs((date.fromisoformat(a) - date.fromisoformat(b)).days)
+
+
+_DESERIALIZER = TypeDeserializer()
 
 
 def list_pending(client, table_name: str = TABLE_NAME) -> list:
@@ -174,6 +276,7 @@ def list_pending(client, table_name: str = TABLE_NAME) -> list:
                 "url": item.get("url", {}).get("S", ""),
                 "note": item.get("note", {}).get("S", ""),
                 "submitted_by": item.get("submitted_by", {}).get("S", ""),
+                "details": _DESERIALIZER.deserialize(item["details"]) if "M" in item.get("details", {}) else None,
             })
     return pending
 
@@ -206,26 +309,186 @@ def mark_submission(client, sk: str, *, status: str, produced=None, reject_reaso
     )
 
 
-def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to_id,
-                       id_to_int, corpus_titles: dict, score=True) -> dict:
-    """One submission -> {status, produced, reject_reason, items, artifact}.
+def _rejected(reason: str) -> dict:
+    return {"status": "rejected", "produced": [], "reject_reason": reason[:500],
+            "items": [], "artifact": []}
 
-    ``corpus_titles`` is mutated as programs are kept, so a second program on the
+
+def _judge_and_build(opp: Opportunity, *, bedrock, taxonomy, taxonomy_version, int_to_id, id_to_int):
+    """(item, '') for a research grant, (None, reason) when the judge drops it."""
+    verdict = judge_opportunity(opp, bedrock)
+    if not verdict["is_research"]:
+        return None, verdict["reason"] or "not research funding"
+    dense = scoring.score_grant_text(
+        title=opp.title, synopsis=opp.synopsis, opportunity_id=opp.opportunity_id,
+        bedrock=bedrock, taxonomy=taxonomy, int_to_id=int_to_id, id_to_int=id_to_int,
+    )
+    return build_grant_item(opp, dense, taxonomy_version=taxonomy_version, judge=verdict), ""
+
+
+def _artifact_row(opp: Opportunity, item) -> dict:
+    return {"opportunity_id": opp.opportunity_id, "title": opp.title, "sponsor": opp.sponsor,
+            "due_date": opp.due_date,
+            "primary_topic_id": item["primary_topic_id"]["S"] if item else ""}
+
+
+def _text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+_DOLLARS_RE = re.compile(r"\$\s?(\d[\d,]*(?:\.\d+)?)\s*(k|thousand|m|million)?\b", re.IGNORECASE)
+
+
+def _sole_amount(budget: str):
+    """The award size when the budget text names exactly one dollar figure, else None."""
+    scale = {"k": 1e3, "thousand": 1e3, "m": 1e6, "million": 1e6}
+    amounts = {round(float(n.replace(",", "")) * scale.get(unit.lower(), 1))
+               for n, unit in _DOLLARS_RE.findall(budget)}
+    return amounts.pop() if len(amounts) == 1 else None
+
+
+def wcm_attrs(details: dict) -> dict:
+    """WCM's own rules for this round, as DynamoDB attributes. SPS shows these only to
+    signed-in WCM people. Every key is always written, NULL when the email did not say, so
+    last year's limit cannot survive on this year's row through ``PRESERVED_ATTRS``."""
+    def s(value):
+        return {"S": value} if value else {"NULL": True}
+    shared = details.get("shared_with_ithaca")
+    return {
+        "wcm_internal_deadline": s(_iso_date(details.get("internal_deadline"))),
+        "wcm_sponsor_deadline": s(_iso_date(details.get("sponsor_deadline"))),
+        "wcm_application_limit": s(_text(details.get("limit"))),
+        "wcm_shared_with_ithaca": {"BOOL": shared} if isinstance(shared, bool) else {"NULL": True},
+        "wcm_page": s(_text(details.get("wcm_page"))),
+    }
+
+
+def _page_program(url: str, title: str, bedrock) -> dict:
+    """What the funder's page says about this one program; {} if unreadable or not clear which."""
+    try:
+        programs = extract_programs(fetch_page_text(url), url, bedrock)
+    except FetchRejected as exc:
+        log.info("page not read, using the email alone (%s): %s", url, exc)
+        return {}
+    wanted = match_tokens(title)
+    same = [p for p in programs if match_tokens(p["title"]) - _FILLER == wanted - _FILLER]
+    # A page about one program may word the title differently, but must share a telling word.
+    alone = [p for p in programs if len(programs) == 1 and match_tokens(p["title"]) & wanted - _COMMON]
+    return (same or alone or [{}])[0]
+
+
+# Extensions seen in the email archive run days to weeks; the next round is a year or a half-year on.
+_SAME_ROUND_DAYS = 90
+
+
+def _process_details(sub: dict, details: dict, *, corpus: list, score: bool, bedrock, **scorer) -> dict:
+    """One program described by a funding email -> the ``process_submission`` outcome.
+
+    Deadlines in the email beat the page's. Three results besides a new grant:
+    a held row that is stale is rewritten under its own id (so an SPS suppression still
+    holds); a held row that is current only takes the WCM deadline and limit, returned as
+    ``wcm_update``; a current row that already has this round is a duplicate.
+    """
+    url, title = sub["url"], _text(details["title"])
+    today = now_iso()[:10]
+    internal, due = _iso_date(details.get("internal_deadline")), _iso_date(details.get("sponsor_deadline"))
+    if due and internal and due < internal:
+        due = ""  # a sponsor deadline before WCM's own cannot be right
+        details = {**details, "sponsor_deadline": ""}
+    if (internal or due) and (internal or due) < today:
+        return _rejected(f"'{title}': expired deadline {internal or due}")
+    status = "forecasted" if details.get("anticipated") is True else "open"
+    attrs = wcm_attrs(details)
+
+    held = find_held(corpus, title=title, sponsor=_text(details.get("sponsor")),
+                     urls=[url, _text(details.get("wcm_page"))], today=today,
+                     incoming_dated=bool(internal or due))
+    if (held and due and not internal and held["wcm_internal_deadline"] and held["due_date"] >= today
+            and _days_between(due, held["due_date"]) <= _SAME_ROUND_DAYS):
+        # The sponsor is still open but WCM's deadline is known and passed: not a new round.
+        return _rejected(f"'{title}': duplicate of {held['opportunity_id']}")
+    if held and not is_stale(held, today, incoming_dated=bool(internal or due)):
+        if not internal or internal == held["wcm_internal_deadline"]:
+            return _rejected(f"'{title}': duplicate of {held['opportunity_id']}")
+        if held["source"] != "grants_gov":  # the daily sweep owns a grants.gov row's own fields
+            attrs["status"] = {"S": status}
+            if due or held["due_date"] < internal:  # a date before WCM's own is last round's
+                attrs["due_date"] = {"S": due}
+        if (held["wcm_internal_deadline"] >= today
+                and _days_between(internal, held["wcm_internal_deadline"]) <= _SAME_ROUND_DAYS):
+            # Same round, moved deadline: what this email leaves out still stands.
+            attrs = {k: v for k, v in attrs.items() if "NULL" not in v}
+        held.update(wcm_internal_deadline=internal, due_date=attrs["due_date"]["S"] if "due_date" in attrs else held["due_date"])
+        # Not in ``produced``: suppressing this submission must not delete a row it only annotated.
+        return {"status": "processed", "produced": [], "reject_reason": None, "items": [],
+                "artifact": [], "wcm_update": (held["opportunity_id"], attrs)}
+    if held and held["source"] == "grants_gov":
+        held = None  # a closed notice stays closed; the new round is a new grant
+
+    description, eligibility, budget = (_text(details.get(k)) for k in ("description", "eligibility", "budget"))
+    page = {}
+    if not (description and eligibility and budget and (internal or due)):
+        page = _page_program(url, title, bedrock)
+    if not due:
+        page_due = _iso_date(page.get("due_date"))
+        if page_due and not internal and page_due < today:
+            return _rejected(f"'{title}': expired deadline {page_due}")
+        due = page_due if page_due >= internal else ""  # an older date is last round's
+    old = held or {}
+    sponsor = _text(details.get("sponsor")) or old.get("sponsor") or page.get("sponsor")
+    synopsis = description or _text(page.get("synopsis")) or old.get("synopsis") or f"{title}. {sponsor or ''}".strip()
+    opp = build_opportunity({
+        **page, "title": title, "sponsor": sponsor, "due_date": due,
+        "synopsis": f"{synopsis}\n\nAward: {budget}" if budget and budget not in synopsis else synopsis,
+        "eligibility_raw": eligibility or _text(page.get("eligibility_raw")) or old.get("eligibility_raw"),
+        "award_ceiling": page.get("award_ceiling") or _sole_amount(budget),
+    }, url=url, ingested_at=now_iso())
+    opp.status = status
+    if held:
+        opp.opportunity_id, opp.source = held["opportunity_id"], held["source"]
+
+    item = None
+    if score:
+        item, dropped = _judge_and_build(opp, bedrock=bedrock, **scorer)
+        if item is None:
+            return _rejected(f"'{opp.title}': {dropped}")
+        item.update(attrs)
+    if held:
+        corpus.remove(held)
+    corpus.append(corpus_record(**{**vars(opp), "wcm_internal_deadline": internal,
+                                   "wcm_page": _text(details.get("wcm_page"))}))
+    return {"status": "processed", "produced": [opp.opportunity_id], "reject_reason": None,
+            "items": [item] if item else [], "artifact": [_artifact_row(opp, item)]}
+
+
+def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to_id,
+                       id_to_int, corpus: list, score=True) -> dict:
+    """One submission -> {status, produced, reject_reason, items, artifact[, wcm_update]}.
+
+    ``corpus`` (``load_corpus``) is mutated as programs are kept, so a second program on the
     same page (or a later submission in the same run) dedups against the first.
     ``score=False`` (dry-run) skips the judge + scorer and builds no items.
     """
+    scorer = dict(taxonomy=taxonomy, taxonomy_version=taxonomy_version,
+                  int_to_id=int_to_id, id_to_int=id_to_int)
+    details = sub.get("details") or {}
+
+    def from_email():
+        return _process_details(sub, details, corpus=corpus, score=score, bedrock=bedrock, **scorer)
+
+    described = bool(_text(details.get("title")))
+    if described and details.get("page_first") is not True:
+        return from_email()
+
     url = sub["url"]
     try:
         text = fetch_page_text(url)
     except FetchRejected as exc:
-        return {"status": "rejected", "produced": [], "reject_reason": str(exc),
-                "items": [], "artifact": []}
+        return from_email() if described else _rejected(str(exc))
 
     programs = extract_programs(text, url, bedrock)
     if not programs:
-        return {"status": "rejected", "produced": [],
-                "reject_reason": "no funding programs found on the page",
-                "items": [], "artifact": []}
+        return _rejected("no funding programs found on the page")
 
     today = now_iso()[:10]
     ingested_at = now_iso()
@@ -236,44 +499,42 @@ def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to
             drops.append(f"'{opp.title}': expired deadline {opp.due_date}")
             continue
         tokens = title_tokens(opp.title)
-        duplicate_of = corpus_titles.get(tokens)
+        duplicate_of = next((r["opportunity_id"] for r in corpus if tokens and r["tokens"] == tokens), None)
         if duplicate_of:
             drops.append(f"'{opp.title}': duplicate of {duplicate_of}")
             continue
-        if not score:  # dry-run: count it, spend nothing
-            kept.append((opp, None))
-            corpus_titles[tokens] = opp.opportunity_id
-            continue
-        verdict = judge_opportunity(opp, bedrock)
-        if not verdict["is_research"]:
-            drops.append(f"'{opp.title}': {verdict['reason'] or 'not research funding'}")
-            continue
-        dense = scoring.score_grant_text(
-            title=opp.title, synopsis=opp.synopsis, opportunity_id=opp.opportunity_id,
-            bedrock=bedrock, taxonomy=taxonomy, int_to_id=int_to_id, id_to_int=id_to_int,
-        )
-        item = build_grant_item(opp, dense, taxonomy_version=taxonomy_version, judge=verdict)
+        item = None
+        if score:  # dry-run: count it, spend nothing
+            item, dropped = _judge_and_build(opp, bedrock=bedrock, **scorer)
+            if item is None:
+                drops.append(f"'{opp.title}': {dropped}")
+                continue
         kept.append((opp, item))
-        corpus_titles[tokens] = opp.opportunity_id
+        corpus.append(corpus_record(**vars(opp)))
 
     if drops:
         log.info("dropped %d program(s) from %s: %s", len(drops), url, "; ".join(drops))
     if not kept:
-        return {"status": "rejected", "produced": [],
-                "reject_reason": "; ".join(drops)[:500] or "nothing usable on the page",
-                "items": [], "artifact": []}
+        return _rejected("; ".join(drops) or "nothing usable on the page")
     return {
         "status": "processed",
         "produced": [opp.opportunity_id for opp, _ in kept],
         "reject_reason": None,
         "items": [item for _, item in kept if item is not None],
-        "artifact": [
-            {"opportunity_id": opp.opportunity_id, "title": opp.title, "sponsor": opp.sponsor,
-             "due_date": opp.due_date,
-             "primary_topic_id": item["primary_topic_id"]["S"] if item else ""}
-            for opp, item in kept
-        ],
+        "artifact": [_artifact_row(opp, item) for opp, item in kept],
     }
+
+
+def apply_wcm_update(client, opportunity_id: str, attrs: dict, table_name: str = TABLE_NAME) -> None:
+    """Set only ``attrs`` on a held grant; everything else on the row is left alone."""
+    client.update_item(
+        TableName=table_name,
+        Key={"PK": {"S": f"GRANT#{opportunity_id}"}, "SK": {"S": "META"}},
+        UpdateExpression="SET " + ", ".join(f"#{k} = :{k}" for k in attrs),
+        ConditionExpression="attribute_exists(PK)",  # never create a partial grant
+        ExpressionAttributeNames={f"#{k}": k for k in attrs},
+        ExpressionAttributeValues={f":{k}": v for k, v in attrs.items()},
+    )
 
 
 def drain(*, dry_run: bool = False) -> dict:
@@ -289,7 +550,7 @@ def drain(*, dry_run: bool = False) -> dict:
         return {"pending": 0, "processed": 0, "rejected": 0, "failed": 0, "persisted": 0,
                 "skipped_not_pending": 0}
 
-    corpus_titles = load_corpus_title_index(dynamo)
+    corpus = load_corpus(dynamo)
     processed = rejected = failed = persisted = skipped = 0
     for sub in pending:
         # One bad page/Bedrock hiccup skips that submission (it stays pending and
@@ -305,7 +566,7 @@ def drain(*, dry_run: bool = False) -> dict:
                 continue
             outcome = process_submission(
                 sub, bedrock=bedrock, taxonomy=taxonomy, taxonomy_version=taxonomy_version,
-                int_to_id=int_to_id, id_to_int=id_to_int, corpus_titles=corpus_titles,
+                int_to_id=int_to_id, id_to_int=id_to_int, corpus=corpus,
                 score=not dry_run,
             )
         except Exception as exc:  # noqa: BLE001 - skip-and-continue is the point
@@ -313,11 +574,18 @@ def drain(*, dry_run: bool = False) -> dict:
             log.warning("skip submission %s (%s): %s", sub["sk"], sub["url"], exc)
             continue
         log.info("%s %s -> %s%s", outcome["status"].upper(), sub["url"],
-                 ", ".join(outcome["produced"]) or "-",
+                 ", ".join(outcome["produced"]) or outcome.get("wcm_update", "-")[0],
                  f" ({outcome['reject_reason']})" if outcome["reject_reason"] else "")
         if dry_run:
             continue
         persisted += put_grants(dynamo, outcome["items"])
+        if "wcm_update" in outcome:
+            try:
+                apply_wcm_update(dynamo, *outcome["wcm_update"])
+            except Exception as exc:  # noqa: BLE001 - same skip-and-continue; stays pending
+                failed += 1
+                log.warning("skip submission %s: WCM fields not written: %s", sub["sk"], exc)
+                continue
         mark_submission(dynamo, sub["sk"], status=outcome["status"],
                         produced=outcome["produced"], reject_reason=outcome["reject_reason"])
         if outcome["status"] == "processed":

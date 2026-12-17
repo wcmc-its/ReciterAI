@@ -50,6 +50,40 @@ and the Scholars Profile System silently falls back to prose-regex eligibility f
    a human-readable `reject_reason` (truncated to 500 chars). A crashed submission
    stays `pending` and is retried next run (per-item try/except, same as `ingest`).
 
+## Submissions with `details`
+
+SPS's funding-email importer can send what the email already said, in an optional `details`
+map on the queue item. Items without it behave exactly as above.
+
+| Key | Meaning |
+|---|---|
+| `title` | Required. Without it the map is ignored. No "(Anticipated)" suffix |
+| `sponsor`, `description`, `eligibility`, `budget`, `limit` | Text, or empty |
+| `internal_deadline`, `sponsor_deadline` | `YYYY-MM-DD`, or empty |
+| `shared_with_ithaca` | true, false, or null when not stated |
+| `anticipated` | true stores the grant as `forecasted` |
+| `page_first` | true for a weekly-digest link. The page is read as if there were no `details`; the email is used only when the page cannot be read |
+| `wcm_page` | The program's page on the WCM funding site; the best key for finding last year's row |
+
+- Without `page_first`, one submission is one program. The page is fetched only to fill blanks, and an unreadable
+  page no longer loses the grant. Email deadlines beat page deadlines.
+- The program is matched to a held row by program page, then title, then title without filler
+  words (`find_held`). The match must be the only one; when unsure it adds a grant. What happens next depends on that row:
+
+| Held row | Result |
+|---|---|
+| None, or a closed grants.gov notice | New `manual_url` grant |
+| Deadline passed, or undated while the email has a date | Rewritten under its own id |
+| Current, and the WCM deadline is new or changed | Only the `wcm_*` fields change (plus status and due date when it is not a grants.gov row). The submission is `processed` with no produced ids |
+| Current, same round | Rejected as a duplicate |
+
+- A row rewritten under its own id counts as produced by that submission. Suppressing the
+  submission and running `--cleanup-suppressed --apply` deletes it, even if it was first a
+  curated row. A row that only took WCM fields is never deleted this way.
+- WCM's own rules are stored as `wcm_internal_deadline`, `wcm_sponsor_deadline`,
+  `wcm_application_limit`, `wcm_shared_with_ithaca` and `wcm_page`. They survive the daily
+  sweep through `PRESERVED_ATTRS`. They are for signed-in WCM people only: never publish them.
+
 ## Verify after a run
 
 ```bash
