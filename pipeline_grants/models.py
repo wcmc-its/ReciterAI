@@ -26,5 +26,6 @@ class Opportunity:
     due_date: str = ""
     status: str = ""
     eligibility_raw: str = ""
+    offer: str = ""  # funder-page describe read: research_funding / fellowship_or_career_award / prize / ...
     cfda_list: list = field(default_factory=list)
     ingested_at: str = ""
