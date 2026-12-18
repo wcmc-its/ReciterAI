@@ -405,7 +405,9 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
 
 class Fetcher:
     """fetch_page with a per-host pause (the larger of ours and the host's robots.txt
-    Crawl-delay) and one fetch per URL per run."""
+    Crawl-delay) and one fetch per URL per run. ``errors`` keeps why a URL was not read,
+    code first then the detail ("fetch_failed: HTTP 403 at ..."), so a log line tells a
+    wrong address from a refusal without probing the site again."""
 
     def __init__(self, fetch=fetch_page, delay=HOST_DELAY_S, sleep=time.sleep, host_delay=crawl_delay):
         self._fetch, self._delay, self._sleep, self._host_delay = fetch, delay, sleep, host_delay
@@ -426,7 +428,7 @@ class Fetcher:
             final, text, links = self._fetch(url)
             page = {"url": final, "text": text, "links": links}
         except FetchRejected as exc:
-            self.errors[url] = exc.code
+            self.errors[url] = str(exc)[:200]
             page = None
         self._last[host] = time.monotonic()
         self.cache[url] = page
