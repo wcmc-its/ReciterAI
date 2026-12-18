@@ -351,6 +351,8 @@ def test_program_with_no_usable_description_keeps_the_title_only_text():
      "students only"),
     ({"closed_group": True, "who": ["Applicants must hold a faculty appointment at a US institution."]},
      "past awardees or members only"),
+    ({"elsewhere_only": True, "who": ["Applicants must hold a faculty appointment at a US institution."]},
+     "applicants must be based elsewhere"),
 ])
 def test_programs_not_for_faculty_are_left_out_by_rule(desc, reason):
     res = _described(desc)
@@ -361,6 +363,11 @@ def test_programs_not_for_faculty_are_left_out_by_rule(desc, reason):
 
 def test_who_may_apply_rule_needs_a_passage_from_the_page():
     res = _described({"applicants": ["medical_student"], "who": ["Open to medical students only."]})
+    assert res["programs"][0]["left_out"] == "" and len(R.plan_grants(res, [], TODAY)) == 1
+
+
+def test_elsewhere_only_needs_a_passage_from_the_page():
+    res = _described({"elsewhere_only": True, "who": ["Open to UK-based researchers only."]})
     assert res["programs"][0]["left_out"] == "" and len(R.plan_grants(res, [], TODAY)) == 1
 
 
