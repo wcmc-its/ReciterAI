@@ -193,10 +193,11 @@ def test_fetcher_records_refusals():
     from pipeline_grants.safe_fetch import FetchRejected
 
     def fetch(url):
-        raise FetchRejected("robots_disallowed", url)
+        raise FetchRejected("fetch_failed", f"HTTP 403 at {url}")
 
     f = R.Fetcher(fetch=fetch, delay=0, host_delay=lambda u: 0)
-    assert f("https://a.org/x") is None and f.errors == {"https://a.org/x": "robots_disallowed"}
+    assert f("https://a.org/x") is None
+    assert f.errors == {"https://a.org/x": "fetch_failed: HTTP 403 at https://a.org/x"}
 
 
 class FakeDynamo:
