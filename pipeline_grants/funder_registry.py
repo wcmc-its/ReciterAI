@@ -11,9 +11,11 @@ For each funder:
 2. One AI read over all its pages with ``STATUS_PROMPT`` (the 2026-12-17 pilot's prompt,
    which treats a program whose letter of intent has passed as closed).
 3. Every program must quote its page word for word; one that doesn't is dropped.
-4. A listing page only finds programs. An open program seen on a page that also lists
-   other programs is read again on its own page before it counts; if that read does not
-   agree it is open, with a quoted deadline, it is left out.
+4. An open program seen on a page that also lists other programs is read again on its
+   own page. If that page says something definite, it wins. If there is no own page, or
+   it does not say, the listing counts only when its quote states the deadline's year
+   (a year filled in under the no-year rule does not count) and the listing itself
+   says who may apply; otherwise the program is left out.
 5. Only a confirmed program with a future deadline becomes a grant. A program without a
    date never becomes a grant: it only sets the funder's status.
 6. One more AI read describes the programs about to become grants: what each funds, who
@@ -36,7 +38,7 @@ import logging
 import re
 import time
 import urllib.parse
-from datetime import date
+from datetime import date, timedelta
 
 from pipeline_grants import scoring
 from pipeline_grants.ingest_submissions import (
@@ -66,11 +68,13 @@ Decide whether a faculty member at a US medical college could apply, and by when
  "status_quote": str,
  "programs": [{"title": str, "status": "open_deadline"|"open_all_year"|"not_yet_open"|"closed"|"invitation_only"|"unknown",
    "first_deadline": "YYYY-MM-DD"|null, "first_deadline_kind": "letter of intent"|"application"|"nomination"|"other"|null,
-   "full_deadline": "YYYY-MM-DD"|null, "next_round": str, "quote": str, "page": str}]}
+   "full_deadline": "YYYY-MM-DD"|null, "year_inferred": bool, "open_quote": str,
+   "next_round": str, "quote": str, "page": str}]}
 Rules:
 - One entry per distinct program that gives money for research, training or career development. No past recipients, news, prizes for past work, abstracts, or travel awards.
 - first_deadline is the date by which a NEW applicant must act. If a required letter of intent or pre-proposal was due before today, the program is "closed" to new applicants even when the full application is due later.
-- "open_deadline" needs a first_deadline on or after today that the page states with its year, or whose year the page makes certain. Never guess a year. An opening date, award start date or notification date is not a deadline.
+- "open_deadline" needs a first_deadline on or after today that the page states with its year, or whose year the page makes certain. An opening date, award start date or notification date is not a deadline.
+- A deadline given as a month and day with no year: only when the pages show the program is taking applications NOW (they say applications are open or being accepted, today falls inside the stated application window, or its application form is open), use the next such date on or after today, set "year_inferred": true, and copy into open_quote, word for word, the passage (under 200 characters) that shows it is taking applications now. A yearly schedule ("each year", "annually"), a past year's date, or a date for a round that has not opened is not enough: leave the program "unknown" or "not_yet_open". Otherwise never guess a year, and year_inferred is false.
 - quote: copy, word for word, the shortest passage (under 200 characters) that states the deadline or the status. It must appear in the page text exactly.
 - page: the URL the quote came from.
 - next_round: what the page says about the next cycle, else "".
@@ -136,7 +140,10 @@ def quoted_page(program: dict, pages: list):
 
 def check_programs(read: dict, pages: list, today: str) -> tuple:
     """Programs whose quote is on a page, each tagged with that page; and the drops.
-    An open_deadline program needs a real date on or after today, else it is unknown."""
+    An open_deadline program needs a real date on or after today, else it is unknown. A
+    date whose year the AI filled in also needs a passage, on a page, that shows the
+    program is taking applications now, and must fall within the coming year."""
+    year_ahead = (date.fromisoformat(today) + timedelta(days=366)).isoformat()
     kept, drops = [], []
     for prog in read.get("programs") or []:
         if not isinstance(prog, dict) or not (prog.get("title") or "").strip():
@@ -148,6 +155,12 @@ def check_programs(read: dict, pages: list, today: str) -> tuple:
         prog = {**prog, "page": page["url"], "first_deadline": _iso_date(prog.get("first_deadline"))}
         if prog.get("status") == "open_deadline" and not (prog["first_deadline"] and prog["first_deadline"] >= today):
             prog["status"] = "unknown"
+        prog["year_inferred"] = prog.get("year_inferred") is True
+        if prog["status"] == "open_deadline" and prog["year_inferred"] and not (
+                prog["first_deadline"] <= year_ahead
+                and any(quote_on_page(prog.get("open_quote", ""), p["text"]) for p in pages)):
+            prog["status"] = "unknown"
+            drops.append(f"'{prog['title']}': date has no year and nothing shows it is taking applications now")
         kept.append(prog)
     return kept, drops
 
@@ -320,9 +333,11 @@ def assess_funder(funder: str, pages: list, *, bedrock, fetch, today: str) -> di
         confirms += 1
         cands = own_page_candidates(prog["title"], prog["page"], links.get(prog["page"], []), pages)
         done = confirm(funder, prog, cands, fetch, bedrock, today) if cands else None
-        if done is None:
+        if done is None and prog["first_deadline"][:4] in prog["quote"]:
+            programs[i] = {**prog, "confirmed": True, "listing_only": True}  # until describe: must say who may apply
+        elif done is None:
             programs[i] = {**prog, "confirmed": False}
-            drops.append(f"'{prog['title']}': open on a listing; no own page confirms it, so no grant")
+            drops.append(f"'{prog['title']}': open on a listing that gives no year; no own page confirms it, so no grant")
         else:
             programs[i] = done
             if not done["confirmed"]:
@@ -337,6 +352,11 @@ def assess_funder(funder: str, pages: list, *, bedrock, fetch, today: str) -> di
                 seen.add(page["url"])
                 ordered.append(page)
         for i, done in zip(grants, describe(funder, [programs[i] for i in grants], ordered, bedrock)):
+            listing = [p for p in pages if p["url"] == done["page"]]
+            if done.get("listing_only") and not passages(done["who"], listing, 3):
+                programs[i] = {**done, "confirmed": False}
+                drops.append(f"'{done['title']}': open on a listing; no own page, and the listing does not say who may apply, so no grant")
+                continue
             programs[i] = done
             if done["left_out"]:
                 drops.append(f"'{done['title']}': {done['left_out']}, so no grant")
