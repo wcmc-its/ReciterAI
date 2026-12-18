@@ -122,6 +122,46 @@ def test_own_page_that_does_not_say_leaves_the_listing_claim_unconfirmed():
     assert res["status"] == "open_deadline" and R.plan_grants(res, [], TODAY) == []
 
 
+def _listed(who, listing=LISTING, read=LISTING_READ):
+    """Beta is on the listing only (no link, no own page)."""
+    br = FakeBedrock([("Programs to describe", {"programs": [
+        {"title": "Beta Fellowship", "about": [], "who": who, "applicants": ["faculty"], "offer": "research_funding"}]}),
+        ("Our grants.", read)])
+    res = R.assess_funder("Example Fund", [listing], bedrock=br, fetch=lambda u: None, today=TODAY)
+    return {p["title"]: p for p in res["programs"]}["Beta Fellowship"], res
+
+
+def test_listing_alone_counts_when_it_gives_the_year_and_says_who_may_apply():
+    listing = {**LISTING, "text": LISTING["text"] + " Beta is open to junior faculty at US institutions."}
+    beta, res = _listed(["Beta is open to junior faculty at US institutions."], listing)
+    assert beta["confirmed"] is True
+    assert [(a[0], a[1].title) for a in R.plan_grants(res, [], TODAY)] == [("new", "Beta Fellowship")]
+
+
+def test_listing_alone_does_not_count_when_it_does_not_say_who_may_apply():
+    beta, res = _listed(["Beta is open to junior faculty at US institutions."])  # not on the listing
+    assert beta["confirmed"] is False and R.plan_grants(res, [], TODAY) == []
+    assert any("does not say who may apply" in d for d in res["drops"])
+
+
+def test_listing_alone_does_not_count_without_the_year():
+    read = {**LISTING_READ, "programs": [LISTING_READ["programs"][0],
+            prog("Beta Fellowship", "open_deadline", "2027-02-02", "Beta Fellowship deadline February 2", LISTING["url"])]}
+    beta, res = _listed([], read=read)
+    assert beta["confirmed"] is False and any("gives no year" in d for d in res["drops"])
+
+
+def test_date_without_a_year_needs_proof_the_program_is_open_now():
+    page = {"url": "https://fund.example.org/z/", "text": "Zeta Grant. Applications are now being accepted. Deadline is May 1." + PAD}
+    def read(**extra):
+        p = {**prog("Zeta Grant", "open_deadline", "2027-05-01", "Deadline is May 1", page["url"]), "year_inferred": True, **extra}
+        return R.check_programs({"programs": [p]}, [page], TODAY)[0][0]["status"]
+    assert read(open_quote="Applications are now being accepted") == "open_deadline"
+    assert read(open_quote="Apply today") == "unknown"                      # not on the page
+    assert read() == "unknown"                                              # no proof offered
+    assert read(open_quote="Applications are now being accepted", first_deadline="2028-05-01") == "unknown"  # not the next May 1
+
+
 def test_program_on_its_own_page_needs_no_second_read():
     page = {"url": "https://fund.example.org/delta/", "text": "Delta Award. Letters of intent due March 9, 2027." + PAD}
     br = FakeBedrock([("Delta Award", {"funder_status": "open_deadline", "programs": [
