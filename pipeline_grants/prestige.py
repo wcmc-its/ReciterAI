@@ -129,10 +129,18 @@ def _is_applyable_sponsor(sponsor: str) -> bool:
     return any(k in s for k in _APPLYABLE_SPONSORS)
 
 
+# A funder-page read that says, from the funder's own pages, that the program pays out
+# research money or a fellowship/career award you apply for. It vetoes tier 2 only: a
+# title that says prize/medal/lectureship stays honorific whatever the read says.
+_APPLYABLE_OFFERS = frozenset({"research_funding", "fellowship_or_career_award"})
+
+
 def is_honorific(opp) -> bool:
     t = opp.title or ""
     if _HONORIFIC_RE.search(t) or _RECOGNITION_RE.search(t):
         return True
+    if getattr(opp, "offer", "") in _APPLYABLE_OFFERS:
+        return False
     if (
         _AWARD_RE.search(t)
         and not opp.mechanism

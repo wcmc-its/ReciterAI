@@ -152,9 +152,9 @@ def test_listing_alone_does_not_count_without_the_year():
 
 
 def test_date_without_a_year_needs_proof_the_program_is_open_now():
-    page = {"url": "https://fund.example.org/z/", "text": "Zeta Grant. Applications are now being accepted. Deadline is May 1." + PAD}
+    page = {"url": "https://fund.example.org/z/", "text": "Zeta Pilot Grant. Applications are now being accepted. Deadline is May 1." + PAD}
     def read(**extra):
-        p = {**prog("Zeta Grant", "open_deadline", "2027-05-01", "Deadline is May 1", page["url"]), "year_inferred": True, **extra}
+        p = {**prog("Zeta Pilot Grant", "open_deadline", "2027-05-01", "Deadline is May 1", page["url"]), "year_inferred": True, **extra}
         return R.check_programs({"programs": [p]}, [page], TODAY)[0][0]["status"]
     assert read(open_quote="Applications are now being accepted") == "open_deadline"
     assert read(open_quote="Apply today") == "unknown"                      # not on the page
@@ -171,13 +171,48 @@ def test_program_on_its_own_page_needs_no_second_read():
     assert len(reads) == 1 and res["status"] == "open_deadline"
 
 
-def test_undated_programs_set_status_but_never_make_grants():
+def test_rolling_program_on_its_own_page_becomes_an_undated_continuous_grant():
     page = {"url": "https://fund.example.org/e/", "text": "Epsilon grants are accepted all year." + PAD}
     br = FakeBedrock([("Epsilon", {"funder_status": "open_all_year", "programs": [
         prog("Epsilon Grant", "open_all_year", None, "Epsilon grants are accepted all year", page["url"])]})])
     res = R.assess_funder("Example Fund", [page], bedrock=br, fetch=lambda u: None, today=TODAY)
     assert res["status"] == "open_all_year"
-    assert R.plan_grants(res, [], TODAY) == []
+    [(kind, opp)] = R.plan_grants(res, [], TODAY)
+    assert (kind, opp.due_date, opp.status) == ("new", "", "continuous")
+
+
+ROLLING_LISTING = {"url": "https://fund.example.org/grants/", "text": (
+    "Our grants. Zeta Pilot Grant: applications accepted on a rolling basis. "
+    "Eta Grant: applications accepted on a rolling basis." + PAD),
+    "links": [("https://fund.example.org/grants/zeta-pilot-grant/", "Zeta Pilot Grant")]}
+ROLLING_READ = {"funder_status": "open_all_year", "programs": [
+    prog("Zeta Pilot Grant", "open_all_year", None, "Zeta Pilot Grant: applications accepted on a rolling basis", ROLLING_LISTING["url"]),
+    prog("Eta Grant", "open_all_year", None, "Eta Grant: applications accepted on a rolling basis", ROLLING_LISTING["url"])]}
+
+
+def test_rolling_program_on_a_listing_needs_its_own_page():
+    """Zeta's own page says rolling: a grant. Eta has no own page: the listing alone never
+    confirms a rolling program, since it gives no year to check."""
+    own = {"url": "https://fund.example.org/grants/zeta-pilot-grant/", "text": "Zeta Pilot Grant. We review applications year-round." + PAD, "links": []}
+    br = FakeBedrock([
+        ("year-round", {"funder_status": "open_all_year", "programs": [
+            prog("Zeta Pilot Grant", "open_all_year", None, "We review applications year-round", own["url"])]}),
+        ("Our grants.", ROLLING_READ)])
+    res = R.assess_funder("Example Fund", [ROLLING_LISTING], bedrock=br,
+                          fetch=lambda u: own if u == own["url"] else None, today=TODAY)
+    by = {p["title"]: p for p in res["programs"]}
+    assert by["Zeta Pilot Grant"]["confirmed"] and not by["Eta Grant"]["confirmed"]
+    assert any("Eta Grant" in d and "open all year" in d for d in res["drops"])
+    assert [(a[0], a[1].title) for a in R.plan_grants(res, [], TODAY)] == [("new", "Zeta Pilot Grant")]
+
+
+def test_rolling_program_leaves_a_held_dated_row_alone():
+    corpus = [_held("2027-03-09")]
+    res = {"funder": "Example Fund", "programs": [
+        {"title": "Delta Award", "status": "open_all_year", "confirmed": True, "first_deadline": None,
+         "page": "https://fund.example.org/delta/", "quote": "x", "offer": "research_funding"}]}
+    assert R.plan_grants(res, corpus, TODAY) == [
+        ("same", "funder_page:delta-abc123", {"is_honorific": {"BOOL": False}})]
 
 
 def _result(due, title="Delta Award"):
@@ -201,14 +236,28 @@ def test_returning_program_replaces_last_years_row_under_its_id():
 
 def test_current_program_with_a_moved_date_updates_and_same_date_is_left():
     corpus = [_held("2027-03-01")]
+    # "Delta Award" with no describe offer is still honorific by title; our own row takes this read's call.
+    hon = {"is_honorific": {"BOOL": True}}
     assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [
-        ("update", "funder_page:delta-abc123", {"due_date": {"S": "2027-03-09"}})]
-    assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [("same", "funder_page:delta-abc123")]
+        ("update", "funder_page:delta-abc123", {**hon, "due_date": {"S": "2027-03-09"}})]
+    assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [("same", "funder_page:delta-abc123", hon)]
+
+
+def test_describe_offer_lifts_a_wrong_honorific_flag_on_our_held_row():
+    corpus = [_held("2027-03-09")]
+    res = _result("2027-03-09")
+    res["programs"][0]["offer"] = "fellowship_or_career_award"
+    assert R.plan_grants(res, corpus, TODAY) == [
+        ("same", "funder_page:delta-abc123", {"is_honorific": {"BOOL": False}})]
+    res["programs"][0]["offer"] = "research_funding"
+    [(kind, opp)] = R.plan_grants(res, [], TODAY)
+    assert kind == "new" and opp.offer == "research_funding"
 
 
 def test_held_program_from_another_source_is_matched_not_duplicated():
     corpus = [_held("2027-03-09", source="manual_url")]
-    assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [("same", "manual_url:delta-abc123")]
+    # another source's row: matched, and its honorific flag is not ours to change
+    assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [("same", "manual_url:delta-abc123", {})]
 
 
 def test_source_id_ignores_the_page():
@@ -347,8 +396,6 @@ def test_program_with_no_usable_description_keeps_the_title_only_text():
     ({"offer": "job"}, "not a grant (job)"),
     ({"offer": "in_kind"}, "not a grant (in_kind)"),
     ({"offer": "contest"}, "not a grant (contest)"),
-    ({"applicants": ["medical_student"], "who": ["Applicants must hold a faculty appointment at a US institution."]},
-     "students only"),
     ({"closed_group": True, "who": ["Applicants must hold a faculty appointment at a US institution."]},
      "past awardees or members only"),
     ({"elsewhere_only": True, "who": ["Applicants must hold a faculty appointment at a US institution."]},
@@ -368,6 +415,12 @@ def test_who_may_apply_rule_needs_a_passage_from_the_page():
 
 def test_elsewhere_only_needs_a_passage_from_the_page():
     res = _described({"elsewhere_only": True, "who": ["Open to UK-based researchers only."]})
+    assert res["programs"][0]["left_out"] == "" and len(R.plan_grants(res, [], TODAY)) == 1
+
+
+def test_students_only_programs_are_kept_for_the_matcher_to_gate():
+    res = _described({"applicants": ["medical_student"],
+                      "who": ["Applicants must hold a faculty appointment at a US institution."]})
     assert res["programs"][0]["left_out"] == "" and len(R.plan_grants(res, [], TODAY)) == 1
 
 

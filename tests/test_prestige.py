@@ -5,11 +5,11 @@ from pipeline_grants import prestige
 
 
 def _opp(title="X", mechanism="", award_ceiling=None, estimated_funding=None,
-         sponsor="NIH", program_type=""):
+         sponsor="NIH", program_type="", offer=""):
     return Opportunity(
         opportunity_id="t:1", source="grants_gov", source_id="1", source_url="",
         sponsor=sponsor, title=title, synopsis="s", program_type=program_type,
-        mechanism=mechanism, award_ceiling=award_ceiling, estimated_funding=estimated_funding)
+        mechanism=mechanism, award_ceiling=award_ceiling, estimated_funding=estimated_funding, offer=offer)
 
 
 def test_mechanism_tier():
@@ -64,6 +64,17 @@ def test_is_honorific():
     # applyable funding types spared even with no mechanism
     assert not h(_opp(title="ASCI PSSF Fellowship"))
     assert not h(_opp(title="JEM Early Career Travel Award"))
+
+
+def test_is_honorific_funder_page_offer_veto():
+    """A funder-page read that says the program pays research money or a fellowship/career
+    award lifts the bare-'Award' tier; prize wording still wins."""
+    h = prestige.is_honorific
+    assert h(_opp(title="CRI IGNITE Award", sponsor="Cancer Research Institute"))
+    assert not h(_opp(title="CRI IGNITE Award", sponsor="Cancer Research Institute", offer="fellowship_or_career_award"))
+    assert not h(_opp(title="Gerber Pediatric Research Award", sponsor="Gerber Foundation", offer="research_funding"))
+    assert h(_opp(title="Gerber Pediatric Research Award", sponsor="Gerber Foundation", offer="prize"))
+    assert h(_opp(title="Example Prize for Research", offer="research_funding"))
 
 
 def test_is_honorific_sponsor_veto():
