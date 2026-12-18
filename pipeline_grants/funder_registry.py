@@ -460,8 +460,13 @@ class Fetcher:
 
 
 def load_registry(path: str) -> list:
-    data = json.loads(open(path, encoding="utf-8").read())
-    return [{"funder": r["funder"].strip(), "pages": [u for u in r.get("pages", []) if u.startswith("https://")]}
+    return parse_registry(json.loads(open(path, encoding="utf-8").read()))
+
+
+def parse_registry(data: list) -> list:
+    """Keeps https pages only, plus the fields the mail step reads (site, blocked, mail_domains)."""
+    return [{"funder": r["funder"].strip(), "pages": [u for u in r.get("pages", []) if u.startswith("https://")],
+             **{k: r[k] for k in ("site", "blocked", "mail_domains") if r.get(k)}}
             for r in data if (r.get("funder") or "").strip()]
 
 

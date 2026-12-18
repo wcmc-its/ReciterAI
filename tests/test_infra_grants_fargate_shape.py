@@ -135,8 +135,9 @@ def test_task_policy_s3_objects_scoped_to_grants_prefix(task_policy):
     object_resources = {
         r for r in _resources_for_prefix(task_policy, "s3:") if "/" in r.split(":::")[-1]
     }
-    assert object_resources == {"arn:aws:s3:::wcmc-reciterai-artifacts/grants/*"}, (
-        f"S3 object grants must be exactly grants/*: {sorted(object_resources)}"
+    assert object_resources == {"arn:aws:s3:::wcmc-reciterai-artifacts/grants/*",
+                                "arn:aws:s3:::sps-inbound-mail-*/funding/*"}, (
+        f"S3 object grants must be exactly grants/* + the funding mailbox: {sorted(object_resources)}"
     )
 
 
@@ -147,9 +148,14 @@ def test_task_policy_grants_listbucket_for_key_exists(task_policy):
     assert "s3:ListBucket" in _all_actions(task_policy)
     s3_resources = _resources_for_prefix(task_policy, "s3:")
     assert "arn:aws:s3:::wcmc-reciterai-artifacts" in s3_resources
-    # No S3 leak outside the artifacts bucket.
+    # No S3 leak outside the artifacts bucket, except a read of the funding mailbox.
     for r in s3_resources:
-        assert "wcmc-reciterai-artifacts" in r, f"S3 grant outside the artifacts bucket: {r}"
+        assert "wcmc-reciterai-artifacts" in r or r.startswith("arn:aws:s3:::sps-inbound-mail-*"), (
+            f"S3 grant outside the artifacts bucket: {r}")
+    mail = [s for s in task_policy["Statement"] if any("sps-inbound-mail" in r for r in s["Resource"])]
+    assert {a for s in mail for a in s["Action"]} == {"s3:GetObject", "s3:ListBucket"}, "mailbox is read only"
+    listing = next(s for s in mail if s["Action"] == ["s3:ListBucket"])
+    assert listing["Condition"] == {"StringLike": {"s3:prefix": ["funding/*"]}}
 
 
 def test_task_policy_logs_scoped_to_grants_log_group(task_policy):
@@ -193,7 +199,8 @@ def test_default_command_chains_both_ingests_with_semicolon(container):
     assert container["command"] == [
         "sh",
         "-c",
-        "python -m pipeline_grants.ingest; python -m pipeline_grants.ingest_submissions",
+        "python -m pipeline_grants.funder_mail --apply; python -m pipeline_grants.ingest; "
+        "python -m pipeline_grants.ingest_submissions",
     ]
 
 
