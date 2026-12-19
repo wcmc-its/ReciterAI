@@ -510,7 +510,7 @@ class BedrockClient:
         Raises:
             botocore.exceptions.ClientError: On non-retryable errors or exhausted retries.
         """
-        from botocore.exceptions import ClientError, ReadTimeoutError
+        from botocore.exceptions import ClientError, ConnectionClosedError, EndpointConnectionError, ReadTimeoutError
 
         client = self._get_client()
 
@@ -566,12 +566,14 @@ class BedrockClient:
                         f"{error_code}. Retrying in {wait}s..."
                     )
                     time.sleep(wait)
-            except ReadTimeoutError as e:
+            # A dropped connection is as transient as a read timeout (12-18: one
+            # killed a 3-hour registry write halfway through).
+            except (ReadTimeoutError, ConnectionClosedError, EndpointConnectionError) as e:
                 last_error = e
                 if attempt < max_attempts - 1:
                     wait = min(2 ** attempt, 30)
                     logger.warning(
-                        f"Bedrock read timeout (attempt {attempt + 1}/{max_attempts}). "
+                        f"Bedrock {type(e).__name__} (attempt {attempt + 1}/{max_attempts}). "
                         f"Retrying in {wait}s..."
                     )
                     time.sleep(wait)
