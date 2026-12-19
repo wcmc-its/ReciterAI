@@ -109,6 +109,34 @@ def test_listing_claim_confirmed_on_own_page_becomes_a_grant():
         "funder_page", "2027-01-11", OWN_OPEN["url"], "Example Fund")
 
 
+def _own_page_says(text, status, quote):
+    own = {**OWN_OPEN, "text": "Alpha Investigator Award (AIA). " + text + PAD}
+    br = FakeBedrock([
+        (text, {"funder_status": status, "programs": [prog("Alpha Investigator Award", status, None, quote, own["url"])]}),
+        ("Our grants.", LISTING_READ),
+    ])
+    res = R.assess_funder("Example Fund", [LISTING], bedrock=br, fetch=lambda u: own, today=TODAY)
+    return {p["title"]: p for p in res["programs"]}["Alpha Investigator Award (AIA)"], res
+
+
+def test_dated_listing_beats_a_yearless_timeline_on_the_own_page():
+    alpha, res = _own_page_says("Submissions open in September; full proposals due mid-January.",
+                                "not_yet_open", "Submissions open in September")
+    assert (alpha["status"], alpha["confirmed"], alpha["first_deadline"]) == ("open_deadline", True, "2027-01-11")
+    actions = R.plan_grants(res, [], TODAY)
+    assert [(a[0], a[1].due_date, a[1].source_url) for a in actions] == [("new", "2027-01-11", LISTING["url"])]
+
+
+@pytest.mark.parametrize("text,status,quote", [
+    ("Applications open September 1, 2027.", "not_yet_open", "Applications open September 1, 2027"),
+    ("This program is closed.", "closed", "This program is closed"),
+])
+def test_own_page_with_a_year_or_closed_still_wins(text, status, quote):
+    alpha, res = _own_page_says(text, status, quote)
+    assert (alpha["status"], alpha["confirmed"]) == (status, False)
+    assert R.plan_grants(res, [], TODAY) == []
+
+
 def test_own_page_that_does_not_say_leaves_the_listing_claim_unconfirmed():
     vague = {**OWN_OPEN, "text": "Alpha Investigator Award (AIA). Details to come." + PAD}
     br = FakeBedrock([

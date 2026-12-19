@@ -269,6 +269,9 @@ def read_pages(funder: str, pages: list, bedrock, today: str, note: str = "") ->
         messages=[{"role": "user", "content": f"Funder: {funder}\n\n{body(pages)}"}])
 
 
+YEAR = re.compile(r"\b(?:19|20)\d\d\b")
+
+
 def confirm(funder: str, prog: dict, candidates: list, fetch, bedrock, today: str):
     """Read a listed program on its own page. Returns the program as its own page has it
     (``confirmed`` True only when that page states an open, future deadline, or says the
@@ -285,6 +288,11 @@ def confirm(funder: str, prog: dict, candidates: list, fetch, bedrock, today: st
                 continue
             if p["status"] in OPEN_STATUSES:
                 return {**prog, **p, "title": prog["title"], "confirmed": True}
+            if (p["status"] == "not_yet_open" and prog["status"] == "open_deadline"
+                    and prog["first_deadline"][:4] in prog["quote"] and not YEAR.search(p.get("quote") or "")):
+                # A yearless timeline ("submissions open in September") on the own page does not
+                # beat a listing that names this year's deadline (12-18: 5 AES programs lost).
+                return {**prog, "confirmed": True, "own_page": url}
             if p["status"] != "unknown":  # the own page says something definite: it wins
                 return {**prog, **p, "title": prog["title"], "confirmed": False}
     return None  # no own page read, or it does not say: still open on the listing, no grant
@@ -354,7 +362,7 @@ def assess_funder(funder: str, pages: list, *, bedrock, fetch, today: str) -> di
     grants = [i for i, p in enumerate(programs) if p["status"] in OPEN_STATUSES and p.get("confirmed")]
     if grants:
         seen, ordered = set(), []
-        for page in [fetch(programs[i]["page"]) for i in grants] + pages:
+        for page in [fetch(u) for i in grants for u in (programs[i]["page"], programs[i].get("own_page")) if u] + pages:
             if page and page["url"] not in seen:
                 seen.add(page["url"])
                 ordered.append(page)
