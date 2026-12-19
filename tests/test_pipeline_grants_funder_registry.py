@@ -169,7 +169,24 @@ def test_listing_alone_counts_when_it_gives_the_year_and_says_who_may_apply():
 def test_listing_alone_does_not_count_when_it_does_not_say_who_may_apply():
     beta, res = _listed(["Beta is open to junior faculty at US institutions."])  # not on the listing
     assert beta["confirmed"] is False and R.plan_grants(res, [], TODAY) == []
-    assert any("does not say who may apply" in d for d in res["drops"])
+    assert any("says who may apply" in d for d in res["drops"])
+
+
+@pytest.mark.parametrize("own_text,ok", [
+    ("Beta Fellowship. Open to junior faculty at US institutions.", True),
+    ("Fellowships. Open to junior faculty at US institutions.", False),  # does not name Beta: not its page
+])
+def test_listing_only_program_may_take_who_from_a_page_that_names_it(own_text, ok):
+    beta_url = "https://fund.example.org/grants/beta-fellowship/"
+    listing = {**LISTING, "links": LISTING["links"] + [(beta_url, "Beta Fellowship")]}
+    own = {"url": beta_url, "text": own_text + PAD, "links": []}
+    br = FakeBedrock([("Programs to describe", {"programs": [
+        {"title": "Beta Fellowship", "about": [], "who": ["Open to junior faculty at US institutions."],
+         "applicants": ["faculty"], "offer": "research_funding"}]}), ("Our grants.", LISTING_READ)])
+    res = R.assess_funder("Example Fund", [listing], bedrock=br, fetch=lambda u: own if u == beta_url else None, today=TODAY)
+    beta = {p["title"]: p for p in res["programs"]}["Beta Fellowship"]
+    assert beta["confirmed"] is ok
+    assert [a[1].title for a in R.plan_grants(res, [], TODAY) if a[0] == "new"] == (["Beta Fellowship"] if ok else [])
 
 
 def test_listing_alone_does_not_count_without_the_year():

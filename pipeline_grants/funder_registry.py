@@ -292,7 +292,7 @@ def confirm(funder: str, prog: dict, candidates: list, fetch, bedrock, today: st
                     and prog["first_deadline"][:4] in prog["quote"] and not YEAR.search(p.get("quote") or "")):
                 # A yearless timeline ("submissions open in September") on the own page does not
                 # beat a listing that names this year's deadline (12-18: 5 AES programs lost).
-                return {**prog, "confirmed": True, "own_page": url}
+                return {**prog, "confirmed": True, "own_pages": [url]}
             if p["status"] != "unknown":  # the own page says something definite: it wins
                 return {**prog, **p, "title": prog["title"], "confirmed": False}
     return None  # no own page read, or it does not say: still open on the listing, no grant
@@ -348,7 +348,7 @@ def assess_funder(funder: str, pages: list, *, bedrock, fetch, today: str) -> di
         done = confirm(funder, prog, cands, fetch, bedrock, today) if cands else None
         dated = prog["status"] == "open_deadline"
         if done is None and dated and prog["first_deadline"][:4] in prog["quote"]:
-            programs[i] = {**prog, "confirmed": True, "listing_only": True}  # until describe: must say who may apply
+            programs[i] = {**prog, "confirmed": True, "listing_only": True, "own_pages": cands}  # until describe: must say who may apply
         elif done is None:
             programs[i] = {**prog, "confirmed": False}
             why = "that gives no year" if dated else "as open all year"
@@ -362,15 +362,18 @@ def assess_funder(funder: str, pages: list, *, bedrock, fetch, today: str) -> di
     grants = [i for i, p in enumerate(programs) if p["status"] in OPEN_STATUSES and p.get("confirmed")]
     if grants:
         seen, ordered = set(), []
-        for page in [fetch(u) for i in grants for u in (programs[i]["page"], programs[i].get("own_page")) if u] + pages:
+        for page in [fetch(u) for i in grants for u in [programs[i]["page"], *programs[i].get("own_pages", [])]] + pages:
             if page and page["url"] not in seen:
                 seen.add(page["url"])
                 ordered.append(page)
         for i, done in zip(grants, describe(funder, [programs[i] for i in grants], ordered, bedrock)):
-            listing = [p for p in pages if p["url"] == done["page"]]
-            if done.get("listing_only") and not passages(done["who"], listing, 3):
+            # Who may apply: from the listing, or from a candidate own page that names the program
+            # (it did not confirm the date, but it may well say who is eligible).
+            where = [p for p in pages if p["url"] == done["page"]] + [
+                p for p in ordered if p["url"] in done.get("own_pages", []) and quote_on_page(done["title"], p["text"])]
+            if done.get("listing_only") and not passages(done["who"], where, 3):
                 programs[i] = {**done, "confirmed": False}
-                drops.append(f"'{done['title']}': open on a listing; no own page, and the listing does not say who may apply, so no grant")
+                drops.append(f"'{done['title']}': open on a listing; no own page confirms it, and neither the listing nor a page naming it says who may apply, so no grant")
                 continue
             programs[i] = done
             if done["left_out"]:
