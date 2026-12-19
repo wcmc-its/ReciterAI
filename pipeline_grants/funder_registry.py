@@ -509,9 +509,9 @@ def load_registry(uri: str, s3=None) -> list:
 
 
 def parse_registry(data: list) -> list:
-    """Keeps https pages only, plus the fields the mail step reads (site, blocked, mail_domains)."""
+    """Keeps https pages only, plus site, blocked, mail_domains and hold (program titles never written)."""
     return [{"funder": r["funder"].strip(), "pages": [u for u in r.get("pages", []) if u.startswith("https://")],
-             **{k: r[k] for k in ("site", "blocked", "mail_domains") if r.get(k)}}
+             **{k: r[k] for k in ("site", "blocked", "mail_domains", "hold") if r.get(k)}}
             for r in data if (r.get("funder") or "").strip()]
 
 
@@ -565,6 +565,10 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
             log.warning("FAILED %s: %s", entry["funder"], exc)
             continue
         summary["read"] += 1
+        for i, prog in enumerate(result["programs"]):  # held by hand (by title): never written
+            if prog.get("confirmed") and any(same_program(prog["title"], h) for h in entry.get("hold") or []):
+                result["programs"][i] = {**prog, "confirmed": False}
+                result["drops"].append(f"'{prog['title']}': held by hand, so no grant")
         actions = plan_grants(result, corpus, today)
         results.append({**result, "actions": [a[0] for a in actions]})
         log.info("%s: %s, %d program(s), actions %s, drops %s", entry["funder"], result["status"],
