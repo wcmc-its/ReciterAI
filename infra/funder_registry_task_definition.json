@@ -1,0 +1,51 @@
+{
+  "$schema_note": "ECS Fargate task definition for the WEEKLY FUNDER PAGE READ (funder_registry). Scheduled by EventBridge rule `reciterai-funder-registry-weekly`. Reads every funder in s3://wcmc-reciterai-artifacts/grants/registry/registry.json (the module default), skips blocked funders and funders whose pages did not change, and writes GRANT# rows, funder statuses and page hashes. The registry (funder names and pages) is kept out of this repo.",
+  "family": "reciterai-funder-registry",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "cpu": "512",
+  "memory": "2048",
+  "runtimePlatform": {
+    "operatingSystemFamily": "LINUX",
+    "cpuArchitecture": "X86_64"
+  },
+  "taskRoleArn": "{TASK_ROLE_ARN}",
+  "executionRoleArn": "{EXECUTION_ROLE_ARN}",
+  "containerDefinitions": [
+    {
+      "name": "reciterai-funder-registry",
+      "image": "{IMAGE_URI}",
+      "essential": true,
+      "command": [
+        "sh",
+        "-c",
+        "python -m pipeline_grants.funder_registry --apply"
+      ],
+      "environment": [
+        {
+          "name": "AWS_DEFAULT_REGION",
+          "value": "us-east-1"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "AWS_BEARER_TOKEN_BEDROCK",
+          "valueFrom": "{BEDROCK_API_KEY_SECRET_ARN}"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/reciterai-grants",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "funder-registry"
+        }
+      }
+    }
+  ],
+  "deploy_notes": {
+    "placeholders": "Same as grants_task_definition.json: same image, task role reciterai-grants-task (DynamoDB reciterai + S3 wcmc-reciterai-artifacts/grants/*, which holds the registry), execution role and Bedrock secret. Logs go to the existing /ecs/reciterai-grants group under their own stream prefix, so no new log group or IAM statement."
+  }
+}

@@ -482,14 +482,36 @@ class Fetcher:
         return page
 
 
-def load_registry(path: str) -> list:
-    return parse_registry(json.loads(open(path, encoding="utf-8").read()))
+REGISTRY_URI = "s3://wcmc-reciterai-artifacts/grants/registry/registry.json"
+
+
+def read_json(uri: str, s3=None):
+    """A JSON file, local path or s3://bucket/key."""
+    if not uri.startswith("s3://"):
+        return json.loads(open(uri, encoding="utf-8").read())
+    import boto3
+    bucket, _, key = uri[5:].partition("/")
+    return json.loads((s3 or boto3.client("s3")).get_object(Bucket=bucket, Key=key)["Body"].read())
+
+
+def write_json(uri: str, data, s3=None) -> None:
+    body = json.dumps(data, indent=1, ensure_ascii=False)
+    if not uri.startswith("s3://"):
+        open(uri, "w", encoding="utf-8").write(body)
+        return
+    import boto3
+    bucket, _, key = uri[5:].partition("/")
+    (s3 or boto3.client("s3")).put_object(Bucket=bucket, Key=key, Body=body.encode(), ContentType="application/json")
+
+
+def load_registry(uri: str, s3=None) -> list:
+    return parse_registry(read_json(uri, s3))
 
 
 def parse_registry(data: list) -> list:
-    """Keeps https pages only, plus the fields the mail step reads (site, blocked, mail_domains)."""
+    """Keeps https pages only, plus site, blocked, mail_domains and hold (program titles never written)."""
     return [{"funder": r["funder"].strip(), "pages": [u for u in r.get("pages", []) if u.startswith("https://")],
-             **{k: r[k] for k in ("site", "blocked", "mail_domains") if r.get(k)}}
+             **{k: r[k] for k in ("site", "blocked", "mail_domains", "hold") if r.get(k)}}
             for r in data if (r.get("funder") or "").strip()]
 
 
@@ -518,10 +540,13 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
         int_to_id, id_to_int = scoring.build_index(taxonomy)
         scorer = dict(taxonomy=taxonomy, taxonomy_version=taxonomy.get("taxonomy_version", "taxonomy_v2"),
                       int_to_id=int_to_id, id_to_int=id_to_int)
-    summary = {"funders": len(registry), "unchanged": 0, "unreadable": 0, "failed": 0, "read": 0,
+    summary = {"funders": len(registry), "blocked": 0, "unchanged": 0, "unreadable": 0, "failed": 0, "read": 0,
                "new": 0, "replace": 0, "update": 0, "same": 0, "dropped_by_judge": 0, "dry_run": not apply}
     results = []
     for entry in registry:
+        if entry.get("blocked"):  # bot wall, or held by hand: never read on a schedule
+            summary["blocked"] += 1
+            continue
         pages = [p for p in (fetch(u) for u in entry["pages"]) if p]
         if not pages:
             summary["unreadable"] += 1
@@ -540,6 +565,10 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
             log.warning("FAILED %s: %s", entry["funder"], exc)
             continue
         summary["read"] += 1
+        for i, prog in enumerate(result["programs"]):  # held by hand (by title): never written
+            if prog.get("confirmed") and any(same_program(prog["title"], h) for h in entry.get("hold") or []):
+                result["programs"][i] = {**prog, "confirmed": False}
+                result["drops"].append(f"'{prog['title']}': held by hand, so no grant")
         actions = plan_grants(result, corpus, today)
         results.append({**result, "actions": [a[0] for a in actions]})
         log.info("%s: %s, %d program(s), actions %s, drops %s", entry["funder"], result["status"],
@@ -583,7 +612,7 @@ def write_state(client, funder: str, result: dict, hashes: dict, today: str,
 def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     p = argparse.ArgumentParser(description="Read funders' own program pages (weekly)")
-    p.add_argument("--registry", required=True, help="JSON file: [{funder, pages: [url]}]")
+    p.add_argument("--registry", default=REGISTRY_URI, help="registry JSON, local path or s3://bucket/key")
     p.add_argument("--apply", action="store_true", help="write grants, statuses and page hashes (default: dry run)")
     args = p.parse_args(argv)
     summary = run(load_registry(args.registry), apply=args.apply)

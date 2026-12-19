@@ -57,7 +57,7 @@ def test_eventbridge_has_region(eventbridge_config):
     assert eventbridge_config["region"]
 
 
-def test_eventbridge_defines_eleven_rules(eventbridge_config):
+def test_eventbridge_defines_thirteen_rules(eventbridge_config):
     names = [r["name"] for r in eventbridge_config["rules"]]
     assert names == [
         "reciterai-hot-weekly",
@@ -71,6 +71,8 @@ def test_eventbridge_defines_eleven_rules(eventbridge_config):
         "reciterai-area-signals-daily",
         "reciterai-tools-weekly",
         "reciterai-stage-backfill-weekly",
+        "reciterai-funder-registry-weekly",
+        "reciterai-funder-pages-monthly",
     ]
 
 
@@ -87,6 +89,8 @@ def test_eventbridge_defines_eleven_rules(eventbridge_config):
         ("reciterai-cores-daily", "cron(0 5 * * ? *)"),
         ("reciterai-area-signals-daily", "cron(0 9 * * ? *)"),
         ("reciterai-tools-weekly", "cron(30 3 ? * TUE *)"),
+        ("reciterai-funder-registry-weekly", "cron(0 5 ? * SUN *)"),
+        ("reciterai-funder-pages-monthly", "cron(0 0 1 * ? *)"),
     ],
 )
 def test_cron_expressions_match_plan(eventbridge_config, rule_name, expected_schedule):

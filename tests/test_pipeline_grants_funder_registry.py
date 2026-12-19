@@ -495,3 +495,25 @@ def test_award_ceiling_trusts_one_plain_figure_only():
     assert R.award_ceiling("Up to $100,000 annually ($200,000 total)") is None
     assert R.award_ceiling("a $50 gift card") is None
     assert R.award_ceiling("") is None
+
+
+def test_run_never_reads_a_blocked_funder(monkeypatch):
+    monkeypatch.setattr(R, "load_hashes", lambda client: {})
+    monkeypatch.setattr(R, "load_corpus", lambda client: [])
+    fetched = []
+    s = R.run([{"funder": "Walled", "pages": ["https://c.example.org/"], "blocked": True}], apply=False,
+              client=object(), bedrock=object(), fetch=lambda u: fetched.append(u), score={})
+    assert fetched == [] and s["blocked"] == 1
+
+
+def test_run_never_writes_a_program_held_by_hand(monkeypatch):
+    monkeypatch.setattr(R, "load_hashes", lambda client: {})
+    monkeypatch.setattr(R, "load_corpus", lambda client: [])
+    br = FakeBedrock([
+        ("Applications due January 11", {"funder_status": "open_deadline", "programs": [
+            prog("Alpha Investigator Award", "open_deadline", "2027-01-11", "Applications due January 11, 2027", OWN_OPEN["url"])]}),
+    ])
+    entry = {"funder": "Example Fund", "pages": [OWN_OPEN["url"]], "hold": ["Alpha Investigator Award (AIA)"]}
+    s = R.run([entry], apply=False, client=object(), bedrock=br, fetch=lambda u: OWN_OPEN, score={})
+    assert s["new"] == 0
+    assert R.parse_registry([entry])[0]["hold"] == ["Alpha Investigator Award (AIA)"]
