@@ -291,6 +291,20 @@ def test_call_with_usage_retries_on_throttling_then_succeeds():
     assert fake_boto.converse.call_count == 2
 
 
+def test_call_retries_on_dropped_connection_then_succeeds():
+    """A dropped connection is retried like a read timeout, not raised."""
+    from botocore.exceptions import ConnectionClosedError
+
+    fake_boto = MagicMock()
+    fake_boto.converse.side_effect = [ConnectionClosedError(endpoint_url="https://x"), _happy_response("ok")]
+
+    client = BedrockClient()
+    with patch.object(client, "_get_client", return_value=fake_boto), \
+         patch("utils.bedrock_client.time.sleep"):
+        assert client.call(model=SONNET_MODEL, messages=[{"role": "user", "content": "..."}]) == "ok"
+    assert fake_boto.converse.call_count == 2
+
+
 def test_translate_messages_appends_cachepoint_only_when_opted_in():
     """cache_system=True adds a Bedrock cachePoint after the system text (so the
     prefix is prompt-cached); default keeps the plain single-block system list."""
