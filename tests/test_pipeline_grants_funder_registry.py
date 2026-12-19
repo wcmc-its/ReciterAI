@@ -495,3 +495,12 @@ def test_award_ceiling_trusts_one_plain_figure_only():
     assert R.award_ceiling("Up to $100,000 annually ($200,000 total)") is None
     assert R.award_ceiling("a $50 gift card") is None
     assert R.award_ceiling("") is None
+
+
+def test_run_never_reads_a_blocked_funder(monkeypatch):
+    monkeypatch.setattr(R, "load_hashes", lambda client: {})
+    monkeypatch.setattr(R, "load_corpus", lambda client: [])
+    fetched = []
+    s = R.run([{"funder": "Walled", "pages": ["https://c.example.org/"], "blocked": True}], apply=False,
+              client=object(), bedrock=object(), fetch=lambda u: fetched.append(u), score={})
+    assert fetched == [] and s["blocked"] == 1

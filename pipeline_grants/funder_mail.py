@@ -46,7 +46,7 @@ MIN_DAYS = 7
 MAX_PER_DAY = 20
 FIRST_RUN_DAYS = 7      # with no cursor yet, look back this far
 MAX_SHARED = 3          # more funders than this on one mail domain = a portal
-REGISTRY_URI = "s3://wcmc-reciterai-artifacts/grants/registry/registry.json"
+REGISTRY_URI = funder_registry.REGISTRY_URI
 
 
 # ---------------------------------------------------------------------------
@@ -105,12 +105,7 @@ def pick(state: dict, emailed: set, registry: dict, today: str) -> list:
 # Run
 # ---------------------------------------------------------------------------
 
-def load_registry(uri: str, s3=None) -> list:
-    if not uri.startswith("s3://"):
-        return funder_registry.load_registry(uri)
-    bucket, _, key = uri[5:].partition("/")
-    body = (s3 or boto3.client("s3")).get_object(Bucket=bucket, Key=key)["Body"].read()
-    return funder_registry.parse_registry(json.loads(body))
+load_registry = funder_registry.load_registry
 
 
 def load_state(client, table_name: str = TABLE_NAME) -> dict:

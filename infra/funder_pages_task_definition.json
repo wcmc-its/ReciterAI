@@ -1,0 +1,51 @@
+{
+  "$schema_note": "ECS Fargate task definition for the MONTHLY FUNDER PAGE FINDER (funder_pages --refresh). Scheduled by EventBridge rule `reciterai-funder-pages-monthly`. Re-finds every funder's pages in the registry and writes the registry back: a funder the finder now finds nothing for keeps its old pages; blocked funders are not touched.",
+  "family": "reciterai-funder-pages",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "cpu": "512",
+  "memory": "2048",
+  "runtimePlatform": {
+    "operatingSystemFamily": "LINUX",
+    "cpuArchitecture": "X86_64"
+  },
+  "taskRoleArn": "{TASK_ROLE_ARN}",
+  "executionRoleArn": "{EXECUTION_ROLE_ARN}",
+  "containerDefinitions": [
+    {
+      "name": "reciterai-funder-pages",
+      "image": "{IMAGE_URI}",
+      "essential": true,
+      "command": [
+        "sh",
+        "-c",
+        "python -m pipeline_grants.funder_pages --sites s3://wcmc-reciterai-artifacts/grants/registry/registry.json --out s3://wcmc-reciterai-artifacts/grants/registry/registry.json --refresh"
+      ],
+      "environment": [
+        {
+          "name": "AWS_DEFAULT_REGION",
+          "value": "us-east-1"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "AWS_BEARER_TOKEN_BEDROCK",
+          "valueFrom": "{BEDROCK_API_KEY_SECRET_ARN}"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/reciterai-grants",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "funder-pages"
+        }
+      }
+    }
+  ],
+  "deploy_notes": {
+    "placeholders": "Same as grants_task_definition.json: same image, task role reciterai-grants-task (DynamoDB reciterai + S3 wcmc-reciterai-artifacts/grants/*, which holds the registry), execution role and Bedrock secret. Logs go to the existing /ecs/reciterai-grants group under their own stream prefix, so no new log group or IAM statement."
+  }
+}

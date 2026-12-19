@@ -1,3 +1,4 @@
+import json
 """Funder page finder: synthetic sites only (no real funder data in this repo)."""
 from pipeline_grants import funder_pages as P
 
@@ -84,3 +85,20 @@ def test_collect_stops_at_the_fetch_limit_and_stays_on_the_site():
     links, _ = P.collect(B + "/", [], fetch)
     assert len(fetch.read) == P.MAX_FETCHES
     assert not any("other" in u for _, u, _ in links)
+
+
+def test_refresh_keeps_old_pages_when_none_found_and_skips_blocked(tmp_path, monkeypatch):
+    reg = tmp_path / "registry.json"
+    reg.write_text(json.dumps([
+        {"funder": "Found", "site": "https://a.example.org", "pages": ["https://a.example.org/old"], "mail_domains": ["a.example.org"]},
+        {"funder": "Lost", "site": "https://b.example.org", "pages": ["https://b.example.org/old"]},
+        {"funder": "Walled", "site": "https://c.example.org", "pages": ["https://c.example.org/old"], "blocked": True},
+    ]))
+    new = {"Found": ["https://a.example.org/new"], "Lost": [], "Walled": ["https://c.example.org/new"]}
+    monkeypatch.setattr(P, "BedrockClient", lambda **kw: None)
+    monkeypatch.setattr(P, "find_pages", lambda e, **kw: {"funder": e["funder"], "pages": new[e["funder"]], "note": "", "fetched": 1})
+    assert P.main(["--sites", str(reg), "--out", str(reg), "--refresh", "--workers", "1"]) == 0
+    out = {r["funder"]: r for r in json.loads(reg.read_text())}
+    assert out["Found"]["pages"] == ["https://a.example.org/new"] and out["Found"]["mail_domains"] == ["a.example.org"]
+    assert out["Lost"]["pages"] == ["https://b.example.org/old"]
+    assert out["Walled"]["pages"] == ["https://c.example.org/old"] and out["Walled"]["blocked"] is True

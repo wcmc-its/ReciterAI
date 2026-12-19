@@ -11,9 +11,12 @@ Input and output are private files kept outside this repo:
 
 A funder we could not read, or whose AI call failed, gets no pages and a note saying
 why. It is never guessed. Re-running with the same --out keeps the funders that have
-pages and retries the rest.
+pages and retries the rest. ``--refresh`` re-finds every funder instead (the monthly run):
+a funder the finder now finds nothing for keeps its old pages, and blocked funders are
+not touched.
 
     python -m pipeline_grants.funder_pages --sites sites.json --out registry.json
+    python -m pipeline_grants.funder_pages --sites s3://.../registry.json --out s3://.../registry.json --refresh
 """
 import argparse
 import heapq
@@ -24,7 +27,7 @@ import re
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
-from pipeline_grants.funder_registry import Fetcher, text_hash
+from pipeline_grants.funder_registry import Fetcher, read_json, text_hash, write_json
 from utils.bedrock_client import BedrockClient, SONNET_MODEL
 
 log = logging.getLogger("pipeline_grants.funder_pages")
@@ -182,28 +185,40 @@ def find_pages(entry: dict, *, bedrock, fetch) -> dict:
 def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--sites", required=True, help="JSON file: [{funder, site, hints}]")
-    p.add_argument("--out", required=True, help="registry JSON to write")
+    p.add_argument("--sites", required=True, help="JSON file or s3:// URI: [{funder, site, hints}]")
+    p.add_argument("--out", required=True, help="registry JSON to write, local path or s3:// URI")
+    p.add_argument("--refresh", action="store_true",
+                   help="re-find every funder's pages (monthly run); a funder the finder now finds "
+                        "no pages for keeps its old ones; blocked funders are left as they are")
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args(argv)
-    sites, out = json.loads(pathlib.Path(a.sites).read_text()), pathlib.Path(a.out)
-    have = {r["funder"]: r for r in (json.loads(out.read_text()) if out.exists() else [])}
+    sites = read_json(a.sites)
+    try:
+        have = {r["funder"]: r for r in read_json(a.out)}
+    except Exception:  # noqa: BLE001 - no registry yet (with --refresh the sites file carries the old pages too)
+        have = {}
     bedrock = BedrockClient(read_timeout=180)
 
     def one(entry):
-        if (have.get(entry["funder"]) or {}).get("pages"):
+        old = have.get(entry["funder"]) or {}
+        if a.refresh and (entry.get("blocked") or old.get("blocked")):
+            have[entry["funder"]] = {**old, **entry} if old else entry
+            return
+        if not a.refresh and old.get("pages"):
             return
         try:
             r = find_pages(entry, bedrock=bedrock, fetch=Fetcher())
         except Exception as exc:  # noqa: BLE001 - one bad site must not lose the others' results
             log.exception("failed: %s", entry["funder"])
             r = {"funder": entry["funder"], "pages": [], "note": f"error: {str(exc)[:150]}", "fetched": 0}
+        if a.refresh:  # keep what the registry knows (site, hints, mail domains); old pages unless new ones were found
+            r = {**old, **entry, **r, "pages": r["pages"] or old.get("pages") or entry.get("pages") or []}
         have[entry["funder"]] = r
         log.info("%s: %d page(s) %s", r["funder"], len(r["pages"]), r["note"])
 
     with ThreadPoolExecutor(a.workers) as ex:
         list(ex.map(one, sites))
-    out.write_text(json.dumps(list(have.values()), indent=1, ensure_ascii=False))
+    write_json(a.out, list(have.values()))
     log.info("%d funders, %d with pages", len(have), sum(bool(r["pages"]) for r in have.values()))
     return 0
 
