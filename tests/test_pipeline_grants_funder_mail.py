@@ -108,7 +108,7 @@ def test_run_rereads_matched_funders_and_saves_state():
 
     def reread(entries, **kw):
         calls.append(([e["funder"] for e in entries], kw["apply"]))
-        return {"read": len(entries), "results": []}
+        return {"read": len(entries), "results": [{"funder": "Alpha Fund", "actions": ["new", "same", "replace"]}]}
 
     s3 = FakeS3(MAIL)
     client = FakeDynamo([{"PK": {"S": "FUNDER_MAIL"}, "SK": {"S": "#cursor"}, "at": {"S": at(10).isoformat()}}])
@@ -119,6 +119,8 @@ def test_run_rereads_matched_funders_and_saves_state():
     assert all(r.startswith("bytes=0-") for r in s3.ranges)
     saved = {i["SK"]["S"]: i for i in client.puts}
     assert saved["Alpha Fund"]["emails"] == {"N": "2"} and saved["Alpha Fund"]["last_reread"] == {"S": "2026-12-18"}
+    assert saved["Alpha Fund"]["last_reread_grants"] == {"N": "2"}
+    assert s["unmatched"] == {"ofa-announce.example.edu": 1}
     assert "last_reread" not in saved["Beta Society"]
     assert saved["#cursor"]["at"]["S"] == at(18).isoformat()
 

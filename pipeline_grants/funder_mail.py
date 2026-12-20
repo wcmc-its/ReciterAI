@@ -13,8 +13,8 @@ nothing to do with funders. For each email not seen before:
    can't read its site); the log names it, for the hand pass.
 
 State lives in the ``reciterai`` table under PK ``FUNDER_MAIL``: one row per funder that
-has emailed (first and last email, count, last re-read) and a ``#cursor`` row holding the
-newest S3 LastModified looked at. The S3 keys are SES message ids, not ordered.
+has emailed (first and last email, count, last re-read and the grants it found) and a
+``#cursor`` row holding the newest S3 LastModified looked at. The S3 keys are SES message ids, not ordered.
 
 Dry run is the default: nothing is read again and nothing is written.
 
@@ -148,7 +148,7 @@ def run(registry: list, *, mail_bucket: str, apply: bool = False, s3=None, clien
     index = domain_index(registry)
     by_name = {e["funder"]: e for e in registry}
 
-    summary = {"emails": 0, "no_dmarc": 0, "matched": 0, "blocked_emailed": [], "reread": [],
+    summary = {"emails": 0, "no_dmarc": 0, "matched": 0, "unmatched": {}, "blocked_emailed": [], "reread": [],
                "dry_run": not apply}
     emailed, changed = set(), {}
     newest = since
@@ -162,6 +162,8 @@ def run(registry: list, *, mail_bucket: str, apply: bool = False, s3=None, clien
             continue
         entries = match(domain or "", index)
         summary["matched"] += bool(entries)
+        if not entries and domain:  # a funder's own mail domain shows up here first: add it to mail_domains
+            summary["unmatched"][domain] = summary["unmatched"].get(domain, 0) + 1
         for entry in entries:
             f = entry["funder"]
             row = changed[f] = state.setdefault(f, {})
@@ -176,14 +178,20 @@ def run(registry: list, *, mail_bucket: str, apply: bool = False, s3=None, clien
     summary["reread"] = chosen
     for f in summary["blocked_emailed"]:
         log.info("BLOCKED funder emailed (hand pass): %s", f)
+    if summary["unmatched"]:
+        log.info("DMARC-pass senders matching no funder: %s", summary["unmatched"])
+    found = {}
     if chosen:
         log.info("re-reading %d funder(s): %s", len(chosen), chosen)
         result = reread([by_name[f] for f in chosen], apply=apply, client=client, today=today)
-        result.pop("results", None)
+        # ponytail: counts new + replace before the judge, so a judge drop still counts; split if that matters
+        found = {r["funder"]: sum(a in ("new", "replace") for a in r.get("actions", []))
+                 for r in result.pop("results", None) or []}
         summary["registry"] = result
     if apply:
         for f in chosen:
             changed[f]["last_reread"] = today
+            changed[f]["last_reread_grants"] = found.get(f, 0)  # 0 also when unchanged or unreadable
         changed[CURSOR_SK] = {"at": newest}
         save_state(client, changed)
     return summary
