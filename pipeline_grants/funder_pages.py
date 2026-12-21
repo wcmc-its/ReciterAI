@@ -13,7 +13,8 @@ A funder we could not read, or whose AI call failed, gets no pages and a note sa
 why. It is never guessed. Re-running with the same --out keeps the funders that have
 pages and retries the rest. ``--refresh`` re-finds every funder instead (the monthly run):
 a funder the finder now finds nothing for keeps its old pages, and blocked funders are
-not touched.
+not touched. It does re-read one page of each blocked funder and lists the ones that now
+read as "BLOCKED BUT READABLE"; the flag also means "held by hand", so it is never removed.
 
     python -m pipeline_grants.funder_pages --sites sites.json --out registry.json
     python -m pipeline_grants.funder_pages --sites s3://.../registry.json --out s3://.../registry.json --refresh
@@ -182,6 +183,16 @@ def find_pages(entry: dict, *, bedrock, fetch) -> dict:
     return out
 
 
+def retest_blocked(entry: dict, fetch):
+    """The URL that now reads for a blocked funder (its first page, else its site), or None.
+    Report only: ``blocked`` also means held by hand, so a person decides."""
+    url = re.sub(r"^http:", "https:", ((entry.get("pages") or [None])[0] or entry.get("site") or "").strip())
+    if not url.startswith("https://"):
+        return None
+    page = fetch(url)  # None when refused, robots-disallowed, or too thin (a JS shell)
+    return page["url"] if page else None
+
+
 def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -198,11 +209,19 @@ def main(argv=None) -> int:
     except Exception:  # noqa: BLE001 - no registry yet (with --refresh the sites file carries the old pages too)
         have = {}
     bedrock = BedrockClient(read_timeout=180)
+    readable = []
 
     def one(entry):
         old = have.get(entry["funder"]) or {}
         if a.refresh and (entry.get("blocked") or old.get("blocked")):
             have[entry["funder"]] = {**old, **entry} if old else entry
+            try:
+                url = retest_blocked(have[entry["funder"]], Fetcher())
+            except Exception:  # noqa: BLE001 - a report line, never worth failing the run
+                log.exception("re-test failed: %s", entry["funder"])
+                url = None
+            if url:
+                readable.append(f"{entry['funder']} <{url}>")
             return
         if not a.refresh and old.get("pages"):
             return
@@ -219,7 +238,9 @@ def main(argv=None) -> int:
     with ThreadPoolExecutor(a.workers) as ex:
         list(ex.map(one, sites))
     write_json(a.out, list(have.values()))
-    log.info("%d funders, %d with pages", len(have), sum(bool(r["pages"]) for r in have.values()))
+    log.info("%d funders, %d with pages", len(have), sum(bool(r.get("pages")) for r in have.values()))
+    if readable:
+        log.info("BLOCKED BUT READABLE (consider unflagging): %s", sorted(readable))
     return 0
 
 
