@@ -216,6 +216,13 @@ def test_date_without_a_year_is_kept_when_the_page_shows_a_standing_yearly_sched
     assert read(schedule_quote="Deadlines recur every year") == "unknown"   # not on the page
 
 
+def test_year_no_page_prints_counts_as_inferred_even_when_the_reader_does_not_say_so():
+    page = {"url": "https://fund.example.org/y/", "text": "Eta Grant. Applications are due May 1." + PAD}
+    p = prog("Eta Grant", "open_deadline", "2027-05-01", "Applications are due May 1", page["url"])
+    kept, drops = R.check_programs({"programs": [p]}, [page], TODAY)
+    assert kept[0]["year_inferred"] and kept[0]["status"] == "unknown" and drops
+
+
 def test_program_on_its_own_page_needs_no_second_read():
     page = {"url": "https://fund.example.org/delta/", "text": "Delta Award. Letters of intent due March 9, 2027." + PAD}
     br = FakeBedrock([("Delta Award", {"funder_status": "open_deadline", "programs": [

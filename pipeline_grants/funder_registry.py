@@ -160,7 +160,11 @@ def check_programs(read: dict, pages: list, today: str) -> tuple:
         prog = {**prog, "page": page["url"], "first_deadline": _iso_date(prog.get("first_deadline"))}
         if prog.get("status") == "open_deadline" and not (prog["first_deadline"] and prog["first_deadline"] >= today):
             prog["status"] = "unknown"
-        prog["year_inferred"] = prog.get("year_inferred") is True
+        # The AI sometimes fills in a year without saying so: a year no page prints was inferred.
+        # ponytail: looks for the year anywhere on the pages (or as /27), not beside the date.
+        fd = prog["first_deadline"]
+        prog["year_inferred"] = prog.get("year_inferred") is True or bool(fd) and not any(
+            fd[:4] in p["text"] or f"/{fd[2:4]}" in p["text"] for p in pages)
         if prog["status"] == "open_deadline" and prog["year_inferred"] and not (
                 prog["first_deadline"] <= year_ahead
                 and any(quote_on_page(prog.get(k) or "", p["text"])
