@@ -96,9 +96,35 @@ def test_refresh_keeps_old_pages_when_none_found_and_skips_blocked(tmp_path, mon
     ]))
     new = {"Found": ["https://a.example.org/new"], "Lost": [], "Walled": ["https://c.example.org/new"]}
     monkeypatch.setattr(P, "BedrockClient", lambda **kw: None)
+    monkeypatch.setattr(P, "Fetcher", lambda: lambda url: None)
     monkeypatch.setattr(P, "find_pages", lambda e, **kw: {"funder": e["funder"], "pages": new[e["funder"]], "note": "", "fetched": 1})
     assert P.main(["--sites", str(reg), "--out", str(reg), "--refresh", "--workers", "1"]) == 0
     out = {r["funder"]: r for r in json.loads(reg.read_text())}
     assert out["Found"]["pages"] == ["https://a.example.org/new"] and out["Found"]["mail_domains"] == ["a.example.org"]
     assert out["Lost"]["pages"] == ["https://b.example.org/old"]
     assert out["Walled"]["pages"] == ["https://c.example.org/old"] and out["Walled"]["blocked"] is True
+
+
+def test_refresh_reports_blocked_funders_that_now_read_but_keeps_the_flag(tmp_path, monkeypatch, caplog):
+    reg = tmp_path / "registry.json"
+    reg.write_text(json.dumps([
+        {"funder": "Opened", "site": "https://d.example.org", "pages": ["https://d.example.org/grants"], "blocked": True},
+        {"funder": "Shell", "site": "https://e.example.org", "pages": ["https://e.example.org/grants"], "blocked": True},
+        {"funder": "NoPages", "site": "http://f.example.org", "blocked": True},
+    ]))
+    readable = {"https://d.example.org/grants", "https://f.example.org"}  # Shell's page is too thin: None
+    read = []
+
+    def fetch(url):
+        read.append(url)
+        return {"url": url, "text": PAD, "links": []} if url in readable else None
+    monkeypatch.setattr(P, "BedrockClient", lambda **kw: None)
+    monkeypatch.setattr(P, "Fetcher", lambda: fetch)
+    monkeypatch.setattr(P, "find_pages", lambda e, **kw: (_ for _ in ()).throw(AssertionError("blocked funder searched")))
+    with caplog.at_level("INFO", logger="pipeline_grants.funder_pages"):
+        assert P.main(["--sites", str(reg), "--out", str(reg), "--refresh", "--workers", "1"]) == 0
+    assert sorted(read) == ["https://d.example.org/grants", "https://e.example.org/grants", "https://f.example.org"]
+    line = next(r.getMessage() for r in caplog.records if "BLOCKED BUT READABLE" in r.getMessage())
+    assert "Opened <https://d.example.org/grants>" in line and "NoPages <https://f.example.org>" in line
+    assert "Shell" not in line
+    assert all(r["blocked"] is True for r in json.loads(reg.read_text()))
