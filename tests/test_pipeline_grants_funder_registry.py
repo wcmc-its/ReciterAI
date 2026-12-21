@@ -207,6 +207,15 @@ def test_date_without_a_year_needs_proof_the_program_is_open_now():
     assert read(open_quote="Applications are now being accepted", first_deadline="2028-05-01") == "unknown"  # not the next May 1
 
 
+def test_date_without_a_year_is_kept_when_the_page_shows_a_standing_yearly_schedule():
+    page = {"url": "https://fund.example.org/z/", "text": "Zeta Pilot Grant. Letter of Intent deadline January 15, April 15, October 1." + PAD}
+    def read(**extra):
+        p = {**prog("Zeta Pilot Grant", "open_deadline", "2027-01-15", "Letter of Intent deadline January 15", page["url"]), "year_inferred": True, **extra}
+        return R.check_programs({"programs": [p]}, [page], TODAY)[0][0]["status"]
+    assert read(schedule_quote="Letter of Intent deadline January 15, April 15, October 1") == "open_deadline"
+    assert read(schedule_quote="Deadlines recur every year") == "unknown"   # not on the page
+
+
 def test_program_on_its_own_page_needs_no_second_read():
     page = {"url": "https://fund.example.org/delta/", "text": "Delta Award. Letters of intent due March 9, 2027." + PAD}
     br = FakeBedrock([("Delta Award", {"funder_status": "open_deadline", "programs": [

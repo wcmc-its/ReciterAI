@@ -71,13 +71,13 @@ Decide whether a faculty member at a US medical college could apply, and by when
  "status_quote": str,
  "programs": [{"title": str, "status": "open_deadline"|"open_all_year"|"not_yet_open"|"closed"|"invitation_only"|"unknown",
    "first_deadline": "YYYY-MM-DD"|null, "first_deadline_kind": "letter of intent"|"application"|"nomination"|"other"|null,
-   "full_deadline": "YYYY-MM-DD"|null, "year_inferred": bool, "open_quote": str,
+   "full_deadline": "YYYY-MM-DD"|null, "year_inferred": bool, "open_quote": str, "schedule_quote": str,
    "next_round": str, "quote": str, "page": str}]}
 Rules:
 - One entry per distinct program that gives money for research, training or career development. No past recipients, news, prizes for past work, abstracts, or travel awards.
 - first_deadline is the date by which a NEW applicant must act. If a required letter of intent or pre-proposal was due before today, the program is "closed" to new applicants even when the full application is due later.
 - "open_deadline" needs a first_deadline on or after today that the page states with its year, or whose year the page makes certain. An opening date, award start date or notification date is not a deadline.
-- A deadline given as a month and day with no year: only when the pages show the program is taking applications NOW (they say applications are open or being accepted, today falls inside the stated application window, or its application form is open), use the next such date on or after today, set "year_inferred": true, and copy into open_quote, word for word, the passage (under 200 characters) that shows it is taking applications now. A yearly schedule ("each year", "annually"), a past year's date, or a date for a round that has not opened is not enough: leave the program "unknown" or "not_yet_open". Otherwise never guess a year, and year_inferred is false.
+- A deadline given as a month and day with no year: use the next such date on or after today and set "year_inferred": true in two cases only. (a) The pages show the program is taking applications NOW (they say applications are open or being accepted, today falls inside the stated application window, or its application form is open): copy into open_quote, word for word, the passage (under 200 characters) that shows it. (b) The pages give the date as part of a standing schedule the funder keeps every year: they say so ("each year", "annually", "every year"), or they list the year's rounds with a deadline for each. Copy into schedule_quote, word for word, the passage (under 200 characters) that shows the schedule repeats or lists the rounds. Never (b) when the pages say the program is paused, suspended, under review or not accepting applications, or tie the dates to a past year. Under (b) the next round counts even if its application window has not opened yet. One bare date with nothing saying it repeats, or a past year's date, is not enough, and without (b) neither is a date for a round that has not opened: leave the program "unknown" or "not_yet_open". Otherwise never guess a year, and year_inferred is false.
 - quote: copy, word for word, the shortest passage (under 200 characters) that states the deadline or the status. It must appear in the page text exactly.
 - page: the URL the quote came from.
 - next_round: what the page says about the next cycle, else "".
@@ -146,7 +146,8 @@ def check_programs(read: dict, pages: list, today: str) -> tuple:
     """Programs whose quote is on a page, each tagged with that page; and the drops.
     An open_deadline program needs a real date on or after today, else it is unknown. A
     date whose year the AI filled in also needs a passage, on a page, that shows the
-    program is taking applications now, and must fall within the coming year."""
+    program is taking applications now or keeps a standing yearly schedule, and must
+    fall within the coming year."""
     year_ahead = (date.fromisoformat(today) + timedelta(days=366)).isoformat()
     kept, drops = [], []
     for prog in read.get("programs") or []:
@@ -162,9 +163,10 @@ def check_programs(read: dict, pages: list, today: str) -> tuple:
         prog["year_inferred"] = prog.get("year_inferred") is True
         if prog["status"] == "open_deadline" and prog["year_inferred"] and not (
                 prog["first_deadline"] <= year_ahead
-                and any(quote_on_page(prog.get("open_quote", ""), p["text"]) for p in pages)):
+                and any(quote_on_page(prog.get(k) or "", p["text"])
+                        for k in ("open_quote", "schedule_quote") for p in pages)):
             prog["status"] = "unknown"
-            drops.append(f"'{prog['title']}': date has no year and nothing shows it is taking applications now")
+            drops.append(f"'{prog['title']}': date has no year and nothing shows it is taking applications now or keeps a yearly schedule")
         kept.append(prog)
     return kept, drops
 
@@ -347,7 +349,11 @@ def assess_funder(funder: str, pages: list, *, bedrock, fetch, today: str) -> di
         cands = own_page_candidates(prog["title"], prog["page"], links.get(prog["page"], []), pages)
         done = confirm(funder, prog, cands, fetch, bedrock, today) if cands else None
         dated = prog["status"] == "open_deadline"
-        if done is None and dated and prog["first_deadline"][:4] in prog["quote"]:
+        # A standing yearly schedule on the listing stands in for a stated year (Whitehall:
+        # one page, two programs, one table of deadlines).
+        standing = prog.get("year_inferred") and any(
+            quote_on_page(prog.get("schedule_quote") or "", p["text"]) for p in pages)
+        if done is None and dated and (prog["first_deadline"][:4] in prog["quote"] or standing):
             programs[i] = {**prog, "confirmed": True, "listing_only": True, "own_pages": cands}  # until describe: must say who may apply
         elif done is None:
             programs[i] = {**prog, "confirmed": False}
