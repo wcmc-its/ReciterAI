@@ -341,6 +341,13 @@ def test_reworded_title_on_the_same_page_and_date_is_the_held_grant():
     assert R.plan_grants(res, [other], TODAY)[0][0] == "new"
 
 
+def test_program_read_from_its_pdf_call_is_the_held_grant():
+    res = _result("2027-03-09", title="Delta Award Competition (2027)")
+    res["programs"][0]["page"] = "https://fund.example.org/uploads/2026/12/Delta-RFA.pdf"
+    assert R.plan_grants(res, [_held("2027-03-09")], TODAY)[0][:2] == ("same", "funder_page:delta-abc123")
+    assert R.plan_grants(res, [_held("2027-04-01")], TODAY)[0][0] == "new"
+
+
 def test_sibling_awards_on_one_page_and_date_stay_separate():
     """Shields shares most of its title with Elterman, but Elterman is in this read too."""
     res = _result("2027-03-09", title="Example Shields Research Grant")
@@ -562,3 +569,32 @@ def test_run_never_writes_a_program_held_by_hand(monkeypatch):
     s = R.run([entry], apply=False, client=object(), bedrock=br, fetch=lambda u: OWN_OPEN, score={})
     assert s["new"] == 0
     assert R.parse_registry([entry])[0]["hold"] == ["Alpha Investigator Award (AIA)"]
+
+
+def test_linked_calls_are_the_current_pdf_calls_newest_first():
+    up = "https://fund.example.org/wp-content/uploads/"
+    page = {"url": LISTING["url"], "text": "", "links": [
+        (up + "2026/11/CommonAimsRFAFY27.pdf", "More Information"),
+        (up + "2026/12/FY27InnovativeRFA.pdf", "More Information"),
+        (up + "2026/11/Catalyst.pdf", "Catalyst application guidelines"),
+        (up + "2026/11/Catalyst.pdf", "Again: application guidelines"),
+        (up + "2024/07/Wave2-RFA.pdf", "Download RFA"),            # old
+        (up + "2026/09/Open-Science-Policy.pdf", "Policy"),        # not a call
+        (up + "2026/09/Surface-Biology.pdf", "Annual report"),     # "rfa" only inside a word
+        ("https://fund.example.org/rfa/", "Request for applications")]}
+    assert [u.rsplit("/", 1)[-1] for u in R.linked_calls([page], TODAY)] == [
+        "FY27InnovativeRFA.pdf", "CommonAimsRFAFY27.pdf", "Catalyst.pdf"]
+
+
+def test_run_reads_the_calls_a_page_links(monkeypatch):
+    call = "https://fund.example.org/uploads/2026/12/Zeta-RFA.pdf"
+    site = {"https://fund.example.org/z/": {"url": "https://fund.example.org/z/", "text": "Our grants." + PAD,
+                                           "links": [(call, "More information")]},
+            call: {"url": call, "text": "Zeta Pilot Grant. Letter of intent due January 27, 2027." + PAD, "links": []}}
+    monkeypatch.setattr(R, "load_hashes", lambda c: {})
+    monkeypatch.setattr(R, "load_corpus", lambda c: [])
+    bedrock = FakeBedrock([("Zeta Pilot Grant", {"funder_status": "open_deadline", "programs": [
+        prog("Zeta Pilot Grant", "open_deadline", "2027-01-27", "Letter of intent due January 27, 2027", call)]})])
+    out = R.run([{"funder": "Fund", "pages": ["https://fund.example.org/z/"]}],
+                client=object(), bedrock=bedrock, fetch=site.get, today=TODAY)
+    assert out["new"] == 1 and out["results"][0]["programs"][0]["page"] == call
