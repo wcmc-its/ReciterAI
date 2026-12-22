@@ -38,6 +38,7 @@ happen without Bedrock scoring, DynamoDB writes, or status updates.
 """
 import argparse
 import hashlib
+import html
 import logging
 import re
 import urllib.parse
@@ -166,8 +167,10 @@ def _program_page(url: str) -> str:
     return m.group(1).lower() if m else ""
 
 
-# "NIH: Centers for X" in an email is "Centers for X" on grants.gov.
-_AGENCY_PREFIX_RE = re.compile(r"^(?:National Institutes of Health \(NIH\)|NIH|NSF|CDC)\s*[:\u2013-]\s*")
+# "NIH: Centers for X" or "NIH Centers for X" in an email is "Centers for X" on grants.gov.
+_AGENCY_PREFIX_RE = re.compile(r"^(?:National Institutes of Health \(NIH\)|NIH|NSF|CDC)(?:\s*[:\u2013-]\s*|\s+)")
+# An announcement page puts its number in the title; grants.gov does not.
+_NOTICE_NUMBER_RE = re.compile(r"\b(?:PAR|PAS|PA|RFA|NOT)-(?:[A-Z]{2}-)?\d{2}-\d{3}\b")
 # Words that vary between two names for ONE program. "research" and "fellowship" are not here:
 # a funder's research grant and its fellowship are different programs.
 _FILLER = frozenset("award awards grant grants program programs foundation fund".split())
@@ -180,7 +183,8 @@ _COMMON = _FILLER | frozenset(
 
 
 def match_tokens(title: str) -> frozenset:
-    return title_tokens(_AGENCY_PREFIX_RE.sub("", title or ""))
+    title = _NOTICE_NUMBER_RE.sub(" ", html.unescape(title or ""))  # grants.gov titles hold "&ndash;"
+    return title_tokens(_AGENCY_PREFIX_RE.sub("", title.lstrip(" :\u2013-")))
 
 
 _CORPUS_FIELDS = ("opportunity_id", "source", "source_url", "title", "sponsor", "synopsis",
@@ -498,8 +502,13 @@ def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to
         if opp.due_date and opp.due_date < today:
             drops.append(f"'{opp.title}': expired deadline {opp.due_date}")
             continue
-        tokens = title_tokens(opp.title)
-        duplicate_of = next((r["opportunity_id"] for r in corpus if tokens and r["tokens"] == tokens), None)
+        tokens, match = title_tokens(opp.title), match_tokens(opp.title)
+        # Looser match (no agency prefix or notice number) only against a current grants.gov row:
+        # a reissued notice keeps its title, and other funders reuse the same short titles.
+        duplicate_of = next((r["opportunity_id"] for r in corpus if tokens and (
+            r["tokens"] == tokens
+            or (r["source"] == "grants_gov" and match and r["match"] == match
+                and not is_stale(r, today, incoming_dated=bool(opp.due_date))))), None)
         if duplicate_of:
             drops.append(f"'{opp.title}': duplicate of {duplicate_of}")
             continue
