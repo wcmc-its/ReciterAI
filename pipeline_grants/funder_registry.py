@@ -437,7 +437,7 @@ def _page_key(url: str) -> str:
 
 def _same_page(a: str, b: str) -> bool:
     """One page, or a program read once from the funder's page and once from its PDF call."""
-    return _page_key(a) == _page_key(b) or any(_page_key(u).endswith(".pdf") for u in (a, b))
+    return _page_key(a) == _page_key(b) or any(urllib.parse.urlsplit(u).path.lower().endswith(".pdf") for u in (a, b))
 
 
 def find_reworded(corpus: list, opp, claimed: set):

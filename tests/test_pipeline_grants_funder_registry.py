@@ -343,7 +343,7 @@ def test_reworded_title_on_the_same_page_and_date_is_the_held_grant():
 
 def test_program_read_from_its_pdf_call_is_the_held_grant():
     res = _result("2027-03-09", title="Delta Award Competition (2027)")
-    res["programs"][0]["page"] = "https://fund.example.org/uploads/2026/12/Delta-RFA.pdf"
+    res["programs"][0]["page"] = "https://fund.example.org/uploads/2026/12/Delta-RFA.pdf?v=2"
     assert R.plan_grants(res, [_held("2027-03-09")], TODAY)[0][:2] == ("same", "funder_page:delta-abc123")
     assert R.plan_grants(res, [_held("2027-04-01")], TODAY)[0][0] == "new"
 
