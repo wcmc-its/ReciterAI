@@ -10,7 +10,8 @@ For each funder:
    the deadline and who may apply only there. A funder whose pages all have the same text
    as last time is skipped: no AI call, its status stands, and the grants those pages
    confirmed last time count as confirmed today. It is read anyway, once, when a grant we
-   hold comes within ``REREAD_DAYS`` of its deadline.
+   hold comes within ``REREAD_DAYS`` of its deadline, and every ``REREAD_DAYS`` while we
+   hold a closed one, since a page can print the same yearly dates for years.
 2. One AI read over all its pages with ``STATUS_PROMPT`` (the 2026-12-17 pilot's prompt,
    which treats a program whose letter of intent has passed as closed).
 3. Every program must quote its page word for word; one that doesn't is dropped.
@@ -38,10 +39,11 @@ For each funder:
    status. If the two reads differ, the funder is read again next week.
 9. A grant this reader wrote is closed (status ``closed``) when its program reads as closed,
    its first step having passed for example, and the second read agrees. The next round
-   reopens it. Rows from other sources are never closed here.
+   reopens it. Rows from other sources or funders, and titles held by hand, are never closed here.
 10. A program the funder limits per institution, or opens only to institutions it invites,
    is kept with the funder's status, with the limit and the passage that states it. It
-   makes no new grant: faculty can't apply to it on their own.
+   makes no new grant, and a new round doesn't bring back a passed one: faculty can't apply
+   to it on their own.
 
 Dry run is the default: nothing is written. ``--apply`` writes GRANT# rows, the
 funder's status and the page hashes to the ``reciterai`` table.
@@ -547,8 +549,10 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
     exact = [find_held(corpus, title=p["title"], sponsor=result["funder"], urls=[p.get("page") or ""], today=today,
                        incoming_dated=p.get("status") != "open_all_year") for p in result["programs"]]
     claimed = {r["opportunity_id"] for r in exact if r}
-    closing = [r for r, p in zip(exact, result["programs"]) if r and reads_closed(p, today)
-               and r["source"] == SOURCE and not is_stale(r, today, incoming_dated=False)]
+    # ``find_held`` can match a distinctive title across funders; never close on that alone.
+    closing = [r for r, p in zip(exact, result["programs"]) if r and reads_closed(p, today) and not p.get("held_by_hand")
+               and r["source"] == SOURCE and norm_tokens(r["sponsor"]) == norm_tokens(result["funder"])
+               and not is_stale(r, today, incoming_dated=False)]
     # One title can cover two rounds, one over and one open: the open one keeps the row.
     alive = {r["opportunity_id"] for r, p in zip(exact, result["programs"]) if r and not reads_closed(p, today)}
     for prog in result["programs"]:
@@ -594,15 +598,15 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
                 actions.append(("update", held["opportunity_id"], {**attrs, "due_date": {"S": due}}))
                 held["due_date"] = due
             continue
-        if held:
-            opp.opportunity_id, opp.source = held["opportunity_id"], held["source"]
-            actions.append(("replace", opp, held))
-            corpus.remove(held)
-        elif is_limited(prog):
+        if is_limited(prog):
             n = prog.get("institution_limit")
             prog["left_out"] = f"limited to {n} per institution" if n else "invited institutions only"
             result.setdefault("drops", []).append(f"'{prog['title']}': {prog['left_out']}, so no grant")
             continue
+        if held:
+            opp.opportunity_id, opp.source = held["opportunity_id"], held["source"]
+            actions.append(("replace", opp, held))
+            corpus.remove(held)
         else:
             actions.append(("new", opp))
         corpus.append(corpus_record(**vars(opp)))
@@ -670,7 +674,7 @@ def disagreement(check: dict, due: str, held: list) -> tuple:
 def check_actions(result: dict, actions: list, corpus: list, pages: list, *, bedrock, fetch, today: str) -> tuple:
     """(actions that may be written, settled). Every new grant, returning round and moved date
     gets a second read; one that fails is left out with the reason, which ``write_state`` keeps."""
-    kept, settled = [], True
+    kept, settled, copied = [], True, set()
     by_id = {r["opportunity_id"]: r for r in corpus}
     # Not checked yet, so not "held": else two copies in one read would each rule out the other.
     waiting = {a[1].opportunity_id for a in actions if a[0] in ("new", "replace")}
@@ -680,6 +684,10 @@ def check_actions(result: dict, actions: list, corpus: list, pages: list, *, bed
             continue
         if a[0] == "close":
             held = by_id[a[1]]
+            if a[1] in copied:  # an open program in this same read was found to be this grant
+                log.warning("CHECK CLOSED '%s' (%s): reads closed under one title and open under another", held["title"], a[1])
+                settled = False
+                continue
             own = [p for p in (fetch(held["source_url"]),) if p]
             check = second_read(result["funder"], held["title"], own + [p for p in pages if p["url"] not in {o["url"] for o in own}],
                                 [], bedrock=bedrock, today=today)
@@ -688,6 +696,7 @@ def check_actions(result: dict, actions: list, corpus: list, pages: list, *, bed
             else:
                 log.warning("CHECK CLOSED '%s' (%s): held %s, first read says closed, second read says open: %s",
                             held["title"], a[1], held["due_date"] or "open all year", check.get("open"))
+                settled = False
             continue
         if a[0] == "update":
             oid, title, due = a[1], by_id[a[1]]["title"], a[2]["due_date"]["S"]
@@ -709,6 +718,8 @@ def check_actions(result: dict, actions: list, corpus: list, pages: list, *, bed
             kept.append(a)
             continue
         settled = settled and final
+        if reason.startswith("second copy of "):
+            copied.add(reason.removeprefix("second copy of "))
         prog["left_out"] = f"second read: {reason}"
         result["drops"].append(f"'{title}': {reason}, so nothing written")
         if a[0] != "update":
@@ -797,10 +808,12 @@ def load_hashes(client, table_name: str = TABLE_NAME) -> dict:
 
 
 def reread_due(rows: list, last_read: str, today: str) -> list:
-    """The held grants now within REREAD_DAYS of their deadline that no AI read has covered since."""
-    def opens(due):
-        return (date.fromisoformat(due) - timedelta(days=REREAD_DAYS)).isoformat()
-    return [r for r in rows if _iso_date(r["due_date"]) and last_read < opens(r["due_date"]) <= today]
+    """The held grants an unchanged page must be read again for: one now within REREAD_DAYS of
+    its deadline that no AI read has covered since, or a closed one not looked at for that long."""
+    def before(day):
+        return (date.fromisoformat(day) - timedelta(days=REREAD_DAYS)).isoformat()
+    return [r for r in rows if (last_read <= before(today) if r["status"] == "closed" else
+                                r["due_date"] >= today and _iso_date(r["due_date"]) and last_read < before(r["due_date"]) <= today)]
 
 
 def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch=None,
@@ -837,20 +850,23 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
         if all(hashes.get(u, ("",))[0] == h for u, h in new_hashes.items()):
             last_read = min(hashes[u][1] for u in new_hashes)
             name, on_page = norm_tokens(entry["funder"]), {_page_key(u) for u in new_hashes}
-            ours = [r for r in corpus if r["source"] != "grants_gov" and norm_tokens(r["sponsor"]) == name
-                    and not is_stale(r, today, incoming_dated=False)]
+            ours = [r for r in corpus if r["source"] != "grants_gov" and norm_tokens(r["sponsor"]) == name]
             due = reread_due(ours, last_read, today)
             if not due:
                 summary["unchanged"] += 1
-                for r in ours:
-                    # Only what these pages confirmed at their last read, not every row that links to them.
-                    if _page_key(r["source_url"]) in on_page and r["last_confirmed"] and r["last_confirmed"] >= last_read:
-                        summary["reconfirmed"] += 1
-                        if apply:
-                            apply_wcm_update(client, r["opportunity_id"], {"last_confirmed": {"S": today}})
+                # Only what these pages confirmed at their last read, not every row that links to them.
+                same = [r for r in ours if not is_stale(r, today, incoming_dated=False) and _page_key(r["source_url"]) in on_page
+                        and r["last_confirmed"] and r["last_confirmed"] >= last_read]
+                try:
+                    for r in same if apply else []:
+                        apply_wcm_update(client, r["opportunity_id"], {"last_confirmed": {"S": today}})
+                    summary["reconfirmed"] += len(same)
+                except Exception as exc:  # noqa: BLE001 - one row's failure must not stop the other funders
+                    summary["failed"] += 1
+                    log.warning("FAILED %s: re-confirming: %s", entry["funder"], exc)
                 continue
             summary["reread"] += 1
-            log.info("REREAD %s: unchanged, but due soon: %s", entry["funder"], [(r["title"], r["due_date"]) for r in due])
+            log.info("REREAD %s: unchanged, but due soon or closed: %s", entry["funder"], [(r["title"], r["due_date"]) for r in due])
         try:
             result = assess_funder(entry["funder"], pages, bedrock=bedrock, fetch=fetch, today=today)
         except Exception as exc:  # noqa: BLE001 - one funder's failure must not stop the rest
@@ -860,8 +876,10 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
             continue
         summary["read"] += 1
         for i, prog in enumerate(result["programs"]):  # held by hand (by title): never written
-            if prog.get("confirmed") and any(same_program(prog["title"], h) for h in entry.get("hold") or []):
-                result["programs"][i] = {**prog, "confirmed": False}
+            if not any(same_program(prog["title"], h) for h in entry.get("hold") or []):
+                continue
+            result["programs"][i] = {**prog, "confirmed": False, "held_by_hand": True}
+            if prog.get("confirmed"):
                 result["drops"].append(f"'{prog['title']}': held by hand, so no grant")
         actions = plan_grants(result, corpus, today)
         try:
@@ -878,9 +896,11 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
         summary["stopped_by_check"] += sum((p.get("left_out") or "").startswith("second read") for p in result["programs"])
         if not apply:
             continue
-        items = []
-        for a in actions:
-            if a[0] in ("new", "replace"):
+        try:
+            items = []
+            for a in actions:
+                if a[0] not in ("new", "replace"):
+                    continue
                 item, dropped = _judge_and_build(a[1], bedrock=bedrock, **scorer)
                 if item is None:
                     summary["dropped_by_judge"] += 1
@@ -888,12 +908,15 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
                     continue
                 item["last_confirmed"] = {"S": today}
                 items.append(item)
-            else:
-                attrs = {**a[2], "last_confirmed": {"S": today}}
-                apply_wcm_update(client, a[1], attrs)
-        put_grants(client, items)
-        # Two reads that differ: no hashes, so the funder is read again next run even if its pages are unchanged.
-        write_state(client, entry["funder"], result, new_hashes if settled else {}, today)
+            put_grants(client, items)
+            for a in actions:
+                if a[0] not in ("new", "replace"):
+                    apply_wcm_update(client, a[1], {**a[2], "last_confirmed": {"S": today}})
+            # Two reads that differ: no hashes, so the funder is read again next run even if its pages are unchanged.
+            write_state(client, entry["funder"], result, new_hashes if settled else {}, today)
+        except Exception as exc:  # noqa: BLE001 - no hashes stored, so the next run reads this funder again
+            summary["failed"] += 1
+            log.warning("FAILED %s: writing: %s", entry["funder"], exc)
     summary["results"] = results
     return summary
 

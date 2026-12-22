@@ -508,7 +508,8 @@ def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to
         tokens, match = title_tokens(opp.title), match_tokens(opp.title)
         # Looser match (no agency prefix or notice number) only against a current grants.gov row:
         # a reissued notice keeps its title, and other funders reuse the same short titles.
-        duplicate_of = next((r["opportunity_id"] for r in corpus if tokens and (
+        # A closed row is not shown to anyone, so it can't stand in for a page that is open now.
+        duplicate_of = next((r["opportunity_id"] for r in corpus if tokens and r["status"] != "closed" and (
             r["tokens"] == tokens
             or (r["source"] == "grants_gov" and match and r["match"] == match
                 and not is_stale(r, today, incoming_dated=bool(opp.due_date))))), None)

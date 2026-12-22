@@ -778,6 +778,8 @@ def test_close_is_only_for_our_own_current_row_with_no_open_round():
     assert _plan([unclear])[0] == _plan([shut], source="manual_url")[0] == _plan([shut], due="2026-11-01")[0] == []
     assert _plan([shut, again])[0] == _plan([again, shut])[0] == [("same", "funder_page:delta")]
     assert _plan([shut, {**again, "confirmed": False}])[0] == []
+    assert _plan([shut], sponsor="Totally Different Society")[0] == []  # same title, another funder's grant
+    assert _plan([{**shut, "held_by_hand": True}])[0] == []
 
 
 def test_next_round_reopens_a_closed_grant():
@@ -819,4 +821,45 @@ def test_a_limited_program_is_kept_with_the_status_and_makes_no_new_grant():
         saved = json.loads(row["programs"]["S"])[0]
         assert (saved["institution_limit"], saved["first_deadline_kind"]) == (2, "nomination")
         assert saved["left_out"] == ("" if grants else "limited to 2 per institution")
+    shut = {**prog("Delta Award", "open_deadline", "2027-03-09", "q", DELTA["url"]), "confirmed": True, "institution_limit": 2}
+    assert _plan([shut], status="closed")[0] == _plan([shut], due="2026-03-09")[0] == []  # a new round doesn't bring it back
 
+
+
+def test_a_disputed_close_is_read_again_next_week():
+    for second, hashes in (("unknown", 0), ("no", 1)):
+        client = FakeDynamo(grants=[_grant()])
+        R.run([{"funder": "Example Fund", "pages": [DELTA["url"]]}], apply=True, client=client, score={}, today=TODAY,
+              bedrock=FakeBedrock([agrees(None, open=second), ("Delta Award", CLOSED_READ)]), fetch=lambda u: DELTA)
+        assert sum(p.get("Item", {}).get("PK") == {"S": R.PAGE_PK} for p in client.puts) == hashes
+
+
+def test_a_grant_open_under_a_reworded_title_is_not_closed():
+    """The old round reads closed and claims the held row; the open one is then a copy of that row."""
+    old, new = prog("Delta Award", "closed", "2026-12-01", "q", DELTA["url"]), {
+        **prog("Delta Award 2027 Competition", "open_deadline", "2027-03-09", "q", DELTA["url"]), "confirmed": True}
+    result, corpus = {"funder": "Example Fund", "drops": [], "programs": [old, new]}, [corpus_record(**_grant())]
+    actions = R.plan_grants(result, corpus, TODAY)
+    br = FakeBedrock([("Program: Delta Award 2027", agrees("2027-03-09", same_as=1)[1]), agrees(None, open="no")])
+    assert R.check_actions(result, actions, corpus, [DELTA], bedrock=br, fetch=lambda u: DELTA, today=TODAY) == ([], False)
+
+
+def test_an_unchanged_page_is_read_again_every_month_while_a_grant_is_closed():
+    for today, n in (("2027-01-08", 0), ("2027-01-09", 1)):  # last read 2026-12-10
+        assert _run_unchanged([_grant(status="closed")], today=today)[0]["reread"] == n
+    assert _run_unchanged([_grant(due="2026-11-01")], today="2027-01-09")[0]["reread"] == 0
+
+
+def test_one_funders_failed_write_does_not_stop_the_run():
+    class Flaky(FakeDynamo):
+        def update_item(self, **kw):
+            raise RuntimeError("ConditionalCheckFailed")
+
+    entry = {"funder": "Example Fund", "pages": [DELTA["url"]]}
+    read = {"funder_status": "open_deadline", "programs": [
+        prog("Delta Award", "open_deadline", "2027-03-09", "Delta Award due March 9, 2027", DELTA["url"])]}
+    for hashes in ({DELTA["url"]: R.text_hash(DELTA["text"])}, {}):  # unchanged page, then a read one
+        client = Flaky(hashes, grants=[_grant()])
+        s = R.run([entry, entry], apply=True, client=client, bedrock=FakeBedrock([("Delta Award", read)]),
+                  fetch=lambda u: DELTA, score={}, today=TODAY)
+        assert s["failed"] == 2 and client.puts == []

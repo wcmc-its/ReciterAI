@@ -481,3 +481,9 @@ def test_apply_wcm_update_touches_only_named_attributes():
     kw = client.updated[0]
     assert kw["Key"]["PK"] == {"S": "GRANT#grants_gov:1"} and kw["UpdateExpression"] == "SET #status = :status"
     assert kw["ConditionExpression"] == "attribute_exists(PK)"
+
+
+def test_a_closed_row_does_not_block_a_page_that_is_open_now(monkeypatch):
+    d, page = {"title": "x", "page_first": True}, [{"title": "Widget Scholars", "synopsis": "s", "due_date": "2027-03-05"}]
+    for status, want in (("open", "rejected"), ("closed", "processed")):
+        assert _run(monkeypatch, d, [_held(title="Widget Scholars", status=status)], page=page)["status"] == want
