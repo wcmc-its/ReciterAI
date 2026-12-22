@@ -18,6 +18,12 @@ OWN_OPEN = {"url": "https://fund.example.org/grants/alpha-investigator-award/",
             "text": "Alpha Investigator Award (AIA). Applications due January 11, 2027." + PAD, "links": []}
 
 
+def agrees(due, **kw):
+    """A second read that agrees with the first. The marker is only in that read's request."""
+    return ("Grants we already hold", {"open": "yes", "first_deadline": due, "all_year": due is None,
+                                       "wcm_can_apply": "yes", "pays_for": "research", "same_as": None, **kw})
+
+
 class FakeBedrock:
     """Answers by which page is in the prompt; records calls."""
 
@@ -420,7 +426,7 @@ def test_run_skips_funders_whose_pages_are_unchanged():
 def test_dry_run_reads_but_writes_nothing():
     page = {"url": "https://fund.example.org/delta/", "text": "Delta Award due March 9, 2027." + PAD, "links": []}
     client = FakeDynamo()
-    br = FakeBedrock([("Delta", {"funder_status": "open_deadline", "programs": [
+    br = FakeBedrock([agrees("2027-03-09"), ("Delta", {"funder_status": "open_deadline", "programs": [
         prog("Delta Award", "open_deadline", "2027-03-09", "Delta Award due March 9, 2027", page["url"])]})])
     s = R.run([{"funder": "Example Fund", "pages": [page["url"]]}], client=client, bedrock=br,
               fetch=lambda u: page, today=TODAY)
@@ -593,8 +599,108 @@ def test_run_reads_the_calls_a_page_links(monkeypatch):
             call: {"url": call, "text": "Zeta Pilot Grant. Letter of intent due January 27, 2027." + PAD, "links": []}}
     monkeypatch.setattr(R, "load_hashes", lambda c: {})
     monkeypatch.setattr(R, "load_corpus", lambda c: [])
-    bedrock = FakeBedrock([("Zeta Pilot Grant", {"funder_status": "open_deadline", "programs": [
+    bedrock = FakeBedrock([agrees("2027-01-27"), ("Zeta Pilot Grant", {"funder_status": "open_deadline", "programs": [
         prog("Zeta Pilot Grant", "open_deadline", "2027-01-27", "Letter of intent due January 27, 2027", call)]})])
     out = R.run([{"funder": "Fund", "pages": ["https://fund.example.org/z/"]}],
                 client=object(), bedrock=bedrock, fetch=site.get, today=TODAY)
     assert out["new"] == 1 and out["results"][0]["programs"][0]["page"] == call
+
+
+HELD = [corpus_record(opportunity_id="funder_page:x", source="funder_page", title="Pilot Awards", sponsor="Fund", due_date="2027-03-09")]
+
+
+@pytest.mark.parametrize("change, due, reason, settled", [
+    ({}, "2027-03-09", "", True),
+    ({"open": "opens_later"}, "2027-03-09", "", True),
+    ({"first_deadline": None, "all_year": True}, "", "", True),
+    ({"same_as": 1}, "2027-03-09", "second copy of funder_page:x", True),
+    ({"same_as": 7}, "2027-03-09", "", True),                       # not a number we listed
+    ({"wcm_can_apply": "no"}, "2027-03-09", "not open to WCM", True),
+    ({"pays_for": "travel_or_visit"}, "2027-03-09", "not research money (travel_or_visit)", True),
+    ({"open": "no"}, "2027-03-09", "second read says open: no", False),
+    ({"first_deadline": "2027-02-01"}, "2027-03-09", "second read has 2027-02-01, first read 2027-03-09", False),
+    ({"all_year": False}, "", "second read does not say it is open all year", False),
+])
+def test_disagreement_between_the_two_reads(change, due, reason, settled):
+    assert R.disagreement({**agrees("2027-03-09")[1], **change}, due, HELD) == (reason, settled)
+
+
+def test_an_empty_second_read_never_passes():
+    assert R.disagreement({}, "2027-03-09", [])[0]
+
+
+@pytest.mark.parametrize("answer, hashes", [({"pays_for": "meeting"}, 1), ({"open": "no"}, 0)])
+def test_a_grant_the_second_read_rejects_is_not_written(monkeypatch, answer, hashes):
+    """The reason is kept with the funder's status. Page hashes are stored only when there is
+    nothing to wait for, so a disagreement is read again next week."""
+    monkeypatch.setattr(R, "put_grants", lambda client, items: written.extend(items))
+    written, client = [], FakeDynamo()
+    br = FakeBedrock([agrees("2027-03-09", **answer), ("Programs to describe", {"programs": []}), ("Delta Award", DELTA_READ)])
+    s = R.run([{"funder": "Example Fund", "pages": [RICH["url"]]}], apply=True, client=client, bedrock=br,
+              fetch=lambda u: RICH, score={}, today=TODAY)
+    assert (written, s["new"], s["stopped_by_check"]) == ([], 0, 1)
+    items = [p["Item"] for p in client.puts]
+    assert "second read: " in items[0]["programs"]["S"]
+    assert sum(i["PK"]["S"] == R.PAGE_PK for i in items) == hashes
+
+
+def test_failed_second_read_writes_nothing_so_the_next_run_retries():
+    class HalfDown(FakeBedrock):
+        def call_json(self, model, messages, **kw):
+            if "Grants we already hold" in messages[0]["content"]:
+                raise RuntimeError("ServiceUnavailable")
+            return super().call_json(model, messages, **kw)
+
+    client = FakeDynamo()
+    s = R.run([{"funder": "Example Fund", "pages": [RICH["url"]]}], apply=True, client=client,
+              bedrock=HalfDown([("Programs to describe", {"programs": []}), ("Delta Award", DELTA_READ)]),
+              fetch=lambda u: RICH, score={}, today=TODAY)
+    assert s["failed"] == 1 and client.puts == []
+
+
+def test_two_copies_in_one_read_do_not_rule_each_other_out():
+    """The second is a copy of the first; the first is checked before the second counts as held."""
+    page = {**RICH, "text": RICH["text"] + " Gamma Prize for early work is due March 9, 2027."}
+    result = {"funder": "Example Fund", "drops": [], "programs": [
+        {**prog(t, "open_deadline", "2027-03-09", "q", page["url"]), "confirmed": True} for t in ("Delta Award", "Gamma Prize")]}
+    corpus = []
+    actions = R.plan_grants(result, corpus, TODAY)
+
+    class SaysCopy:
+        def call_json(self, messages, **kw):
+            held = "1. " in messages[0]["content"].split("=== PAGE")[0]
+            return agrees("2027-03-09", same_as=1 if held else None)[1]
+
+    kept, settled = R.check_actions(result, actions, corpus, [page], bedrock=SaysCopy(), fetch=lambda u: page, today=TODAY)
+    assert [a[1].title for a in kept] == ["Delta Award"] and settled
+    assert len(corpus) == 1
+
+
+def test_a_moved_date_needs_the_second_read_too():
+    result = {**_result("2027-04-01"), "drops": []}
+    corpus = [_held("2027-03-09")]
+    actions = R.plan_grants(result, corpus, TODAY)
+    assert actions[0][0] == "update"
+    page = {"url": "https://fund.example.org/delta/", "text": "Delta Award", "links": []}
+    for date_read, n in (("2027-04-01", 1), ("2027-03-09", 0)):
+        kept, _ = R.check_actions(result, actions, corpus, [page], bedrock=FakeBedrock([agrees(date_read)]), fetch=lambda u: page, today=TODAY)
+        assert len(kept) == n
+
+
+def test_held_nearby_finds_the_funder_under_another_name_on_the_same_site():
+    rows = [corpus_record(opportunity_id=i, source="funder_page", title=i, sponsor=sp, due_date=due, source_url=url) for i, sp, due, url in (
+        ("same-site", "Square Foundation", "2027-02-01", "https://www.square.example.org/lotus"),
+        ("like-name", "Example Fund (EXF)", "2027-02-01", "https://other.example.com/a"),
+        ("last-year", "Example Fund", "2026-02-01", "https://square.example.org/old"),
+        ("unrelated", "Another Trust", "2027-02-01", "https://trust.example.net/a"))]
+    got = R.held_nearby(rows, "Example Fund", "https://square.example.org/x", "", TODAY)
+    assert [r["opportunity_id"] for r in got] == ["same-site", "like-name"]
+
+
+def test_check_finds_the_program_even_if_its_title_was_tidied():
+    result = {**_result("2027-04-01", title=" Delta  Award &amp; Prize "), "drops": []}
+    corpus = []
+    actions = R.plan_grants(result, corpus, TODAY)
+    page = {"url": "https://fund.example.org/delta/", "text": "Delta Award", "links": []}
+    kept, _ = R.check_actions(result, actions, corpus, [page], bedrock=FakeBedrock([agrees("2027-04-01")]), fetch=lambda u: page, today=TODAY)
+    assert len(kept) == 1
