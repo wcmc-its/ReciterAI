@@ -304,6 +304,16 @@ def test_current_program_with_a_moved_date_updates_and_same_date_is_left():
     assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [("same", "funder_page:delta-abc123", hon)]
 
 
+def test_guessed_year_never_replaces_a_held_date(caplog):
+    corpus, res = [_held("2027-03-01")], _result("2027-02-01")
+    res["programs"][0]["year_inferred"] = True
+    [(kind, _, attrs)] = R.plan_grants(res, corpus, TODAY)
+    assert kind == "same" and "due_date" not in attrs and corpus[0]["due_date"] == "2027-03-01"
+    assert "CHECK DATE" in caplog.text
+    # last year's row has no current date to protect, so the new round still replaces it
+    assert R.plan_grants(res, [_held("2026-02-01")], TODAY)[0][0] == "replace"
+
+
 def test_describe_offer_lifts_a_wrong_honorific_flag_on_our_held_row():
     corpus = [_held("2027-03-09")]
     res = _result("2027-03-09")

@@ -26,7 +26,8 @@ For each funder:
    elsewhere are left out by rule. Programs for students or trainees are kept: who sees
    them is the matcher's job (its eligibility flags), not this reader's.
 7. A program we already hold is updated in place (``find_held`` / ``is_stale`` from the
-   submissions drain), not dropped as a duplicate of last year's row.
+   submissions drain), not dropped as a duplicate of last year's row. A date with a
+   guessed year does not replace a current one: it is logged as ``CHECK DATE``.
 
 Dry run is the default: nothing is written. ``--apply`` writes GRANT# rows, the
 funder's status and the page hashes to the ``reciterai`` table.
@@ -465,6 +466,11 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
             # Our own rows take this read's honorific call (a re-read can lift a wrong flag).
             attrs = {"is_honorific": {"BOOL": is_honorific(opp)}} if held["source"] == SOURCE else {}
             if held["due_date"] == due or held["source"] == "grants_gov" or not due:
+                actions.append(("same", held["opportunity_id"], attrs))
+            elif prog.get("year_inferred") and held["due_date"]:
+                # A date whose year we filled in never replaces one we hold; a person decides.
+                log.warning("CHECK DATE '%s' (%s): held %s, this read says %s with a guessed year: %s",
+                            held["title"], held["opportunity_id"], held["due_date"], due, prog["quote"])
                 actions.append(("same", held["opportunity_id"], attrs))
             else:
                 actions.append(("update", held["opportunity_id"], {**attrs, "due_date": {"S": due}}))
