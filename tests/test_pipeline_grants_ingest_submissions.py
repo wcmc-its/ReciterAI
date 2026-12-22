@@ -423,6 +423,25 @@ def test_agency_prefix_submitted_twice_is_one_grant(monkeypatch):
     assert "duplicate" in _run(monkeypatch, d, corpus, url="https://other.org/x")["reject_reason"]
 
 
+def test_nih_email_without_a_colon_marks_the_grants_gov_row(monkeypatch):
+    held = _held(opportunity_id="grants_gov:1", source="grants_gov", title="The Widget Consortium (U01)", due_date="2027-03-05")
+    out = _run(monkeypatch, _details(title="NIH The Widget Consortium (U01)"), [held])
+    assert out["wcm_update"][0] == "grants_gov:1" and not out["items"]
+
+
+def test_announcement_page_repeats_a_current_grants_gov_row_only(monkeypatch):
+    d = {"title": "Announcement: Full announcement", "page_first": True}
+    dated = {"synopsis": "s", "due_date": "2027-03-05"}
+    held = dict(opportunity_id="grants_gov:1", source="grants_gov", title="Widgets &amp; Cells &ndash; Tools (R01)", due_date="2027-03-05")
+    for title in ("PAR-27-081: Widgets & Cells \u2013 Tools (R01)", "Widgets & Cells \u2013 Tools (R01) - RFA-DA-28-015",
+                  "NIH Widgets & Cells \u2013 Tools (R01) (RFA-DA-28-015)"):
+        page = [{"title": title, **dated}]
+        assert "duplicate of grants_gov:1" in _run(monkeypatch, d, [_held(**held)], page=page)["reject_reason"]
+        # a reissued notice keeps its title: an expired row does not block the new round
+        assert _run(monkeypatch, d, [_held(**{**held, "due_date": "2026-03-05"})], page=page)["status"] == "processed"
+        assert _run(monkeypatch, d, [_held(**{**held, "source": "spin"})], page=page)["status"] == "processed"
+
+
 def test_next_years_round_clears_last_years_limit(monkeypatch):
     held = _held(wcm_internal_deadline="2026-12-20", due_date="2027-01-05")
     _, attrs = _run(monkeypatch, _details(internal_deadline="2027-12-01", sponsor_deadline="", limit=""), [held])["wcm_update"]
