@@ -6,8 +6,9 @@ list of funders and their pages is kept outside this repo; this module only read
 For each funder:
 
 1. Fetch its pages with ``safe_fetch.fetch_page`` (robots.txt obeyed, SSRF guards, an
-   honest User-Agent). A funder whose pages all have the same text as last time is
-   skipped: no AI call, its status and grants stand.
+   honest User-Agent), and the calls for proposals they link as PDFs: many funders print
+   the deadline and who may apply only there. A funder whose pages all have the same text
+   as last time is skipped: no AI call, its status and grants stand.
 2. One AI read over all its pages with ``STATUS_PROMPT`` (the 2026-12-17 pilot's prompt,
    which treats a program whose letter of intent has passed as closed).
 3. Every program must quote its page word for word; one that doesn't is dropped.
@@ -65,6 +66,7 @@ PAGE_PK = "FUNDER_PAGE"      # SK = page url: text hash and when it was read
 STATUS_PK = "FUNDER_STATUS"  # SK = funder name: status, quote, page, when
 PAGE_TEXT_CAP = 20_000
 MAX_CONFIRMS = 8             # own-page reads per funder per run
+MAX_CALLS = 6                # linked PDF calls read per funder per run, newest first
 HOST_DELAY_S = 1.0
 
 STATUS_PROMPT = """You read a funder's own web pages for a medical college's research office. Today is %s.
@@ -175,6 +177,28 @@ def check_programs(read: dict, pages: list, today: str) -> tuple:
             drops.append(f"'{prog['title']}': date has no year and nothing shows it is taking applications now or keeps a yearly schedule")
         kept.append(prog)
     return kept, drops
+
+
+_CALL_RE = re.compile(r"\b(rf[ap]|loi\b|guidelines?\b|applications?\b|instructions?\b|(request|call) for\b)")
+
+
+def linked_calls(pages: list, today: str) -> list:
+    """The calls for proposals these pages link as PDFs, newest first. Judged on the link's
+    words and file name ("FY27InnovativeRFA.pdf"); one whose newest year is before last
+    year is old. Policies, tax forms and reports don't match."""
+    have, found = {p["url"] for p in pages}, {}
+    for url, label in (link for p in pages for link in p.get("links") or []):
+        path = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+        if not path.lower().endswith(".pdf") or url in have:
+            continue
+        # Splits FY27InnovativeRFA into words before lowercasing.
+        words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", f"{path.rsplit('/', 1)[-1][:-4]} {label}")
+        years = [int(y) for y in re.findall(r"(?<!\d)20\d\d(?!\d)", f"{path} {label}")]
+        years += [2000 + int(y) for y in re.findall(r"FY(\d\d)(?!\d)", f"{path} {label}")]
+        if _CALL_RE.search(" ".join(words).lower()) and (not years or max(years) >= int(today[:4]) - 1):
+            uploaded = re.search(r"/(20\d\d/\d\d)/", path)  # WordPress files uploads by month
+            found.setdefault(url, (max(years, default=0), uploaded.group(1) if uploaded else ""))
+    return sorted(found, key=found.get, reverse=True)[:MAX_CALLS]
 
 
 def listing_pages(programs: list) -> set:
@@ -411,6 +435,11 @@ def _page_key(url: str) -> str:
     return re.sub(r"^https?://(?:www\.)?", "", (url or "").lower()).rstrip("/")
 
 
+def _same_page(a: str, b: str) -> bool:
+    """One page, or a program read once from the funder's page and once from its PDF call."""
+    return _page_key(a) == _page_key(b) or any(urllib.parse.urlsplit(u).path.lower().endswith(".pdf") for u in (a, b))
+
+
 def find_reworded(corpus: list, opp, claimed: set):
     """The held row for this program under another wording of its title, or None. The AI words
     a title a little differently on each read ("Applied Research Grant" / "... Competition"),
@@ -419,7 +448,7 @@ def find_reworded(corpus: list, opp, claimed: set):
     accounts for: sibling awards share a page and a date, and most of a title."""
     funder = norm_tokens(opp.sponsor)
     return next((r for r in corpus if r["opportunity_id"] not in claimed
-                 and r["due_date"] == opp.due_date and _page_key(r["source_url"]) == _page_key(opp.source_url)
+                 and r["due_date"] == opp.due_date and _same_page(r["source_url"] or "", opp.source_url)
                  and norm_tokens(r["sponsor"]) == funder and same_program(r["title"], opp.title)), None)
 
 
@@ -593,6 +622,7 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
             log.info("UNREADABLE %s: %s", entry["funder"], {u: fetch.errors.get(u) for u in entry["pages"]}
                      if hasattr(fetch, "errors") else "")
             continue
+        pages += [p for p in (fetch(u) for u in linked_calls(pages, today)) if p]
         new_hashes = {p["url"]: text_hash(p["text"]) for p in pages}
         if all(hashes.get(u) == h for u, h in new_hashes.items()):
             summary["unchanged"] += 1

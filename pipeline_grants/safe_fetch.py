@@ -6,8 +6,8 @@ defense-in-depth: https only, every DNS answer must be globally routable (which
 rejects loopback, RFC1918, link-local/metadata 169.254.*, CGNAT 100.64/10, and
 the other reserved ranges via ``ipaddress.is_global``), redirects are followed
 manually with each hop re-validated, the response is size/time-capped, and only
-text content is accepted. The page text is returned tag-stripped, ready for the
-extraction prompt.
+text content or a PDF is accepted. The page text is returned tag-stripped, ready for
+the extraction prompt.
 
 ponytail: resolve-then-connect leaves a DNS-rebinding TOCTOU (urllib re-resolves
 after our check); pinning the connection to the validated IP needs a custom
@@ -16,6 +16,7 @@ population — today's callers are dev-role staff whose every submission is
 audit-logged upstream.
 """
 import html
+import io
 import ipaddress
 import re
 import socket
@@ -24,12 +25,17 @@ import urllib.parse
 import urllib.request
 import urllib.robotparser
 
+from pypdf import PdfReader
+
 MAX_BYTES = 2 * 1024 * 1024
+MAX_PDF_BYTES = 10 * 1024 * 1024  # a cut-off PDF can't be opened, so a larger one is refused
+MAX_PDF_PAGES = 40
 TIMEOUT_S = 15
 MAX_REDIRECTS = 3
 MIN_TEXT_CHARS = 500  # thinner than this = JS-rendered or empty; reject with reason
 
-_ACCEPTED_TYPES = ("text/html", "text/plain")
+_PDF = "application/pdf"
+_ACCEPTED_TYPES = ("text/html", "text/plain", _PDF)
 _USER_AGENT = "ReciterAI-opportunity-ingest/1.0 (Weill Cornell Medicine research development)"
 
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
@@ -71,6 +77,14 @@ def strip_html_text(body: str) -> str:
     return _WS_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", no_blocks))).strip()
 
 
+def pdf_text(raw: bytes) -> str:
+    """The text of a PDF. A scan has none, so its caller sees ``content_too_thin``."""
+    try:
+        return "\n".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(raw)).pages[:MAX_PDF_PAGES])
+    except Exception as exc:  # noqa: BLE001 - pypdf raises many types on a broken or locked file
+        raise FetchRejected("pdf_unreadable", f"{type(exc).__name__}: {exc}") from exc
+
+
 def _get(url: str, *, accepted=_ACCEPTED_TYPES, obey_robots: bool = False):
     """Guarded GET -> (final_url, content_type, body). Every redirect hop is re-validated,
     and with ``obey_robots`` each hop must also be allowed by its host's robots.txt."""
@@ -88,6 +102,11 @@ def _get(url: str, *, accepted=_ACCEPTED_TYPES, obey_robots: bool = False):
                 content_type = response.headers.get_content_type()
                 if content_type not in accepted:
                     raise FetchRejected("content_type_unsupported", f"{content_type} at {current}")
+                if content_type == _PDF:
+                    raw = response.read(MAX_PDF_BYTES + 1)
+                    if len(raw) > MAX_PDF_BYTES:
+                        raise FetchRejected("pdf_too_large", current)
+                    return current, content_type, pdf_text(raw)
                 raw = response.read(MAX_BYTES)  # cap; a longer page is truncated
                 charset = response.headers.get_content_charset() or "utf-8"
         except FetchRejected:
@@ -121,7 +140,7 @@ def fetch_page_text(url: str) -> str:
 
     Raises FetchRejected with code ``https_required`` / ``invalid_url`` /
     ``ssrf_blocked`` / ``too_many_redirects`` / ``content_type_unsupported`` /
-    ``content_too_thin`` / ``fetch_failed``.
+    ``content_too_thin`` / ``pdf_too_large`` / ``pdf_unreadable`` / ``fetch_failed``.
 
     robots.txt is NOT consulted here: this path serves one URL a staff member pasted,
     like a browser would. Scheduled reading uses ``fetch_page``, which obeys it.

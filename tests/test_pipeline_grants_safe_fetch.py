@@ -4,6 +4,7 @@ import pytest
 
 from pipeline_grants.safe_fetch import (
     FetchRejected,
+    MAX_PDF_BYTES,
     MIN_TEXT_CHARS,
     fetch_page_text,
     strip_html_text,
@@ -30,7 +31,7 @@ class _FakeHeaders:
 
 class _FakeResponse:
     def __init__(self, body: str, content_type="text/html"):
-        self._body = body.encode("utf-8")
+        self._body = body if isinstance(body, bytes) else body.encode("utf-8")
         self.headers = _FakeHeaders(content_type)
 
     def read(self, n):
@@ -105,11 +106,44 @@ def test_rejects_unsupported_content_type(monkeypatch):
     monkeypatch.setattr("socket.getaddrinfo", _resolver({"a.org": PUBLIC}))
     monkeypatch.setattr(
         "urllib.request.urlopen",
-        lambda req, timeout: _FakeResponse(LONG_BODY, content_type="application/pdf"),
+        lambda req, timeout: _FakeResponse(LONG_BODY, content_type="image/png"),
     )
     with pytest.raises(FetchRejected) as exc:
-        fetch_page_text("https://a.org/grants.pdf")
+        fetch_page_text("https://a.org/grants.png")
     assert exc.value.code == "content_type_unsupported"
+
+
+def _pdf(text: str) -> bytes:
+    """A one-page PDF that shows ``text``."""
+    stream = b"BT /F1 12 Tf 72 720 Td (" + text.encode("ascii") + b") Tj ET"
+    objs = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+            b"<</Length %d>>stream\n%s\nendstream" % (len(stream), stream),
+            b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+    out, at = b"%PDF-1.4\n", []
+    for i, obj in enumerate(objs, 1):
+        at.append(len(out))
+        out += b"%d 0 obj%s\nendobj\n" % (i, obj)
+    xref = b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % n for n in at)
+    return out + xref + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % len(out)
+
+
+@pytest.mark.parametrize("body, want", [
+    (_pdf("Letter of intent due January 27, 2027. " * 20), None),
+    (_pdf("Scan"), "content_too_thin"),
+    (b"%PDF-1.4 cut off", "pdf_unreadable"),
+    (b"%PDF-1.4" + b" " * MAX_PDF_BYTES, "pdf_too_large"),
+])
+def test_reads_a_pdf_or_says_why_not(monkeypatch, body, want):
+    monkeypatch.setattr("socket.getaddrinfo", _resolver({"a.org": PUBLIC}))
+    monkeypatch.setattr("urllib.request.urlopen",
+                        lambda req, timeout: _FakeResponse(body, content_type="application/pdf"))
+    if want is None:
+        assert "due January 27, 2027" in fetch_page_text("https://a.org/rfa.pdf")
+        return
+    with pytest.raises(FetchRejected) as exc:
+        fetch_page_text("https://a.org/rfa.pdf")
+    assert exc.value.code == want
 
 
 def test_rejects_thin_pages(monkeypatch):
