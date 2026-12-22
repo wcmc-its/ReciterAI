@@ -188,7 +188,7 @@ def match_tokens(title: str) -> frozenset:
 
 
 _CORPUS_FIELDS = ("opportunity_id", "source", "source_url", "title", "sponsor", "synopsis",
-                  "eligibility_raw", "due_date", "wcm_internal_deadline", "wcm_page")
+                  "eligibility_raw", "due_date", "wcm_internal_deadline", "wcm_page", "status", "last_confirmed")
 
 
 def corpus_record(**fields) -> dict:
@@ -220,9 +220,12 @@ def load_corpus(client, table_name: str = TABLE_NAME) -> list:
 def is_stale(rec: dict, today: str, *, incoming_dated: bool) -> bool:
     """Can a new round replace this row? Yes once its deadline passed, or when it never had
     one and the new round does. A grants.gov row follows its own date only: WCM's deadline
-    passing does not close the notice, and no date there means open all year."""
+    passing does not close the notice, and no date there means open all year. A row the
+    funder page read closed waits for its next round, whatever date it holds."""
     if rec["source"] == "grants_gov":
         return bool(rec["due_date"]) and rec["due_date"] < today
+    if rec["status"] == "closed":
+        return True
     deadline = rec["wcm_internal_deadline"] or rec["due_date"]
     return deadline < today if deadline else incoming_dated
 
@@ -505,7 +508,8 @@ def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to
         tokens, match = title_tokens(opp.title), match_tokens(opp.title)
         # Looser match (no agency prefix or notice number) only against a current grants.gov row:
         # a reissued notice keeps its title, and other funders reuse the same short titles.
-        duplicate_of = next((r["opportunity_id"] for r in corpus if tokens and (
+        # A closed row is not shown to anyone, so it can't stand in for a page that is open now.
+        duplicate_of = next((r["opportunity_id"] for r in corpus if tokens and r["status"] != "closed" and (
             r["tokens"] == tokens
             or (r["source"] == "grants_gov" and match and r["match"] == match
                 and not is_stale(r, today, incoming_dated=bool(opp.due_date))))), None)

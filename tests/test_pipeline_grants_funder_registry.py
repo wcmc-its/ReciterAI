@@ -1,4 +1,6 @@
 """Funder page registry: synthetic pages only (no real funder data in this repo)."""
+import json
+
 import pytest
 
 from pipeline_grants import funder_registry as R
@@ -234,7 +236,7 @@ def test_program_on_its_own_page_needs_no_second_read():
     br = FakeBedrock([("Delta Award", {"funder_status": "open_deadline", "programs": [
         prog("Delta Award", "open_deadline", "2027-03-09", "Letters of intent due March 9, 2027", page["url"])]})])
     res = R.assess_funder("Example Fund", [page], bedrock=br, fetch=lambda u: None, today=TODAY)
-    reads = [c for c in br.calls if "Programs to describe" not in c]
+    reads = [c for c in br.calls if "\nPrograms to " not in c]  # not the limits and describe reads
     assert len(reads) == 1 and res["status"] == "open_deadline"
 
 
@@ -393,18 +395,18 @@ def test_fetcher_records_refusals():
 
 
 class FakeDynamo:
-    def __init__(self, hashes=None):
-        self.hashes, self.puts = hashes or {}, []
+    def __init__(self, hashes=None, read_at="2026-12-10", grants=()):
+        self.hashes, self.read_at, self.grants, self.puts = hashes or {}, read_at, list(grants), []
 
     def get_paginator(self, op):
-        hashes = self.hashes
+        hashes, read_at, grants = self.hashes, self.read_at, self.grants
 
         class P:
             def paginate(self, **kw):
                 if op == "query":
-                    yield {"Items": [{"SK": {"S": u}, "text_hash": {"S": h}} for u, h in hashes.items()]}
+                    yield {"Items": [{"SK": {"S": u}, "text_hash": {"S": h}, "read_at": {"S": read_at}} for u, h in hashes.items()]}
                 else:
-                    yield {"Items": []}
+                    yield {"Items": [{k: {"S": v} for k, v in g.items()} for g in grants]}
         return P()
 
     def put_item(self, **kw):
@@ -704,3 +706,160 @@ def test_check_finds_the_program_even_if_its_title_was_tidied():
     page = {"url": "https://fund.example.org/delta/", "text": "Delta Award", "links": []}
     kept, _ = R.check_actions(result, actions, corpus, [page], bedrock=FakeBedrock([agrees("2027-04-01")]), fetch=lambda u: page, today=TODAY)
     assert len(kept) == 1
+
+
+DELTA = {"url": "https://fund.example.org/delta/", "text": "Delta Award due March 9, 2027." + PAD, "links": []}
+
+
+def _grant(due="2027-03-09", **kw):
+    return {"opportunity_id": "funder_page:delta", "source": "funder_page", "source_url": DELTA["url"], "title": "Delta Award",
+            "sponsor": "Example Fund", "due_date": due, "status": "open", "last_confirmed": "2026-12-10", **kw}
+
+
+def _run_unchanged(grants, answers=(), today=TODAY):
+    client = FakeDynamo({DELTA["url"]: R.text_hash(DELTA["text"])}, grants=grants)
+    br = FakeBedrock(list(answers))
+    s = R.run([{"funder": "Example Fund", "pages": [DELTA["url"]]}], apply=True, client=client, bedrock=br,
+              fetch=lambda u: DELTA, score={}, today=today)
+    return s, br, client.puts
+
+
+def _updates(puts):
+    return [(p["Key"]["PK"]["S"], {k.strip(":"): v["S"] for k, v in p["ExpressionAttributeValues"].items()}) for p in puts if "Key" in p]
+
+
+def test_unchanged_page_confirms_the_grants_it_confirmed_last_time():
+    s, br, puts = _run_unchanged([
+        _grant(),
+        _grant(opportunity_id="spin:never-confirmed", source="spin", title="Old Award", last_confirmed=""),
+        _grant(opportunity_id="funder_page:not-seen-last-time", title="Gone Award", last_confirmed="2026-11-01"),
+        _grant(opportunity_id="funder_page:closed", title="Shut Award", status="closed"),
+        _grant(opportunity_id="funder_page:other-page", title="Far Award", source_url="https://fund.example.org/far/")])
+    assert (s["unchanged"], s["reconfirmed"], br.calls) == (1, 1, [])
+    assert _updates(puts) == [("GRANT#funder_page:delta", {"last_confirmed": TODAY})]
+
+
+def test_a_grant_near_its_deadline_is_read_again_once_though_its_page_is_unchanged():
+    read = ("Delta Award", {"funder_status": "open_deadline", "programs": [
+        prog("Delta Award", "open_deadline", "2027-03-09", "Delta Award due March 9, 2027", DELTA["url"])]})
+    assert _run_unchanged([_grant()], [read], today="2027-02-06")[0]["reread"] == 0  # 31 days before
+    s, br, _ = _run_unchanged([_grant()], [read], today="2027-02-07")
+    assert (s["reread"], s["read"], s["unchanged"], s["same"]) == (1, 1, 0, 1) and br.calls
+    assert R.reread_due([_grant()], "2027-02-07", "2027-02-14") == []  # read inside the window already
+    assert R.reread_due([_grant(due=""), _grant(due="2027-01")], "2026-12-10", TODAY) == []
+
+
+CLOSED_READ = {"funder_status": "closed", "programs": [
+    prog("Delta Award", "closed", "2026-12-01", "Delta Award due March 9, 2027", DELTA["url"])]}
+
+
+@pytest.mark.parametrize("second, closed", [("no", True), ("yes", False), ("opens_later", False), ("unknown", False), (None, False)])
+def test_a_grant_whose_first_step_has_passed_is_closed_only_if_both_reads_agree(second, closed):
+    client = FakeDynamo(grants=[_grant()])
+    s = R.run([{"funder": "Example Fund", "pages": [DELTA["url"]]}], apply=True, client=client, score={}, today=TODAY,
+              bedrock=FakeBedrock([agrees(None, open=second), ("Delta Award", CLOSED_READ)]), fetch=lambda u: DELTA)
+    assert s["close"] == closed
+    assert _updates(client.puts) == ([("GRANT#funder_page:delta", {"status": "closed", "last_confirmed": TODAY})] if closed else [])
+
+
+def _plan(programs, **held):
+    result = {"funder": "Example Fund", "drops": [], "programs": programs}
+    corpus = [corpus_record(**_grant(**held))]
+    return [a[:2] if a[0] != "new" else ("new",) for a in R.plan_grants(result, corpus, TODAY)], result
+
+
+def test_close_is_only_for_our_own_current_row_with_no_open_round():
+    shut = prog("Delta Award", "closed", "2026-12-01", "q", DELTA["url"])
+    passed = prog("Delta Award", "unknown", "2026-12-01", "q", DELTA["url"])  # an "open" program whose date has gone
+    unclear = prog("Delta Award", "unknown", "", "q", DELTA["url"])
+    again = {**prog("Delta Award", "open_deadline", "2027-03-09", "q", DELTA["url"]), "confirmed": True}
+    close = [("close", "funder_page:delta")]
+    assert _plan([shut])[0] == _plan([passed])[0] == _plan([shut], due="")[0] == close
+    assert _plan([unclear])[0] == _plan([shut], source="manual_url")[0] == _plan([shut], due="2026-11-01")[0] == []
+    assert _plan([shut, again])[0] == _plan([again, shut])[0] == [("same", "funder_page:delta")]
+    assert _plan([shut, {**again, "confirmed": False}])[0] == []
+    assert _plan([shut], sponsor="Totally Different Society")[0] == []  # same title, another funder's grant
+    assert _plan([{**shut, "held_by_hand": True}])[0] == []
+
+
+def test_next_round_reopens_a_closed_grant():
+    again = {**prog("Delta Award", "open_deadline", "2027-03-09", "q", DELTA["url"]), "confirmed": True}
+    result = {"funder": "Example Fund", "drops": [], "programs": [again]}
+    actions = R.plan_grants(result, [corpus_record(**_grant(status="closed"))], TODAY)
+    assert [a[0] for a in actions] == ["replace"]
+    assert (actions[0][1].opportunity_id, actions[0][1].status) == ("funder_page:delta", "open")
+
+
+@pytest.mark.parametrize("said, kept", [
+    ({"institution_limit": 2, "limit_quote": "Each institution may nominate two candidates"}, (2, False)),
+    ({"invited_institutions": True, "limit_quote": "Each institution may nominate two candidates"}, (None, True)),
+    ({"institution_limit": 2, "limit_quote": "One application per campus"}, (None, False)),  # not on the page
+    ({"institution_limit": 2}, (None, False)),
+    ({"institution_limit": True, "limit_quote": "Each institution may nominate two candidates"}, (None, False)),
+    ({}, (None, False)),
+])
+def test_a_limit_counts_only_with_a_passage_from_the_page(said, kept):
+    page = {**DELTA, "text": DELTA["text"] + " Each institution may nominate two candidates."}
+    br = FakeBedrock([("Programs to check for limits", {"programs": [{"title": "Delta Award", **said}]})])
+    got = R.add_limits("Example Fund", DELTA_READ["programs"], [page], br)[0]
+    assert (got["institution_limit"], got["invited_institutions"]) == kept and bool(got["limit_quote"]) == any(kept)
+
+
+def test_a_limited_program_is_kept_with_the_status_and_makes_no_new_grant():
+    page = {**DELTA, "text": DELTA["text"] + " Each institution may nominate two candidates."}
+    read = {"funder_status": "open_deadline", "programs": [{
+        **prog("Delta Award", "open_deadline", "2027-03-09", "Delta Award due March 9, 2027", DELTA["url"]),
+        "first_deadline_kind": "nomination"}]}
+    limit = {"programs": [{"title": "Delta Award", "institution_limit": 2, "limit_quote": "Each institution may nominate two candidates"}]}
+    for grants, new, same in (([], 0, 0), ([_grant()], 0, 1)):  # one we hold already is left alone
+        client = FakeDynamo(grants=grants)
+        s = R.run([{"funder": "Example Fund", "pages": [DELTA["url"]]}], apply=True, client=client, score={}, today=TODAY,
+                  bedrock=FakeBedrock([("Programs to check for limits", limit), ("Programs to describe", {"programs": []}), ("Delta Award", read)]),
+                  fetch=lambda u: page)
+        assert (s["new"], s["same"]) == (new, same)
+        row = next(p["Item"] for p in client.puts if p.get("Item", {}).get("PK") == {"S": R.STATUS_PK})
+        saved = json.loads(row["programs"]["S"])[0]
+        assert (saved["institution_limit"], saved["first_deadline_kind"]) == (2, "nomination")
+        assert saved["left_out"] == ("" if grants else "limited to 2 per institution")
+    shut = {**prog("Delta Award", "open_deadline", "2027-03-09", "q", DELTA["url"]), "confirmed": True, "institution_limit": 2}
+    assert _plan([shut], status="closed")[0] == _plan([shut], due="2026-03-09")[0] == []  # a new round doesn't bring it back
+
+
+
+def test_a_disputed_close_is_read_again_next_week():
+    for second, hashes in (("unknown", 0), ("no", 1)):
+        client = FakeDynamo(grants=[_grant()])
+        R.run([{"funder": "Example Fund", "pages": [DELTA["url"]]}], apply=True, client=client, score={}, today=TODAY,
+              bedrock=FakeBedrock([agrees(None, open=second), ("Delta Award", CLOSED_READ)]), fetch=lambda u: DELTA)
+        assert sum(p.get("Item", {}).get("PK") == {"S": R.PAGE_PK} for p in client.puts) == hashes
+
+
+def test_a_grant_open_under_a_reworded_title_is_not_closed():
+    """The old round reads closed and claims the held row; the open one is then a copy of that row."""
+    old, new = prog("Delta Award", "closed", "2026-12-01", "q", DELTA["url"]), {
+        **prog("Delta Award 2027 Competition", "open_deadline", "2027-03-09", "q", DELTA["url"]), "confirmed": True}
+    result, corpus = {"funder": "Example Fund", "drops": [], "programs": [old, new]}, [corpus_record(**_grant())]
+    actions = R.plan_grants(result, corpus, TODAY)
+    br = FakeBedrock([("Program: Delta Award 2027", agrees("2027-03-09", same_as=1)[1]), agrees(None, open="no")])
+    assert R.check_actions(result, actions, corpus, [DELTA], bedrock=br, fetch=lambda u: DELTA, today=TODAY) == ([], False)
+
+
+def test_an_unchanged_page_is_read_again_every_month_while_a_grant_is_closed():
+    for today, n in (("2027-01-08", 0), ("2027-01-09", 1)):  # last read 2026-12-10
+        assert _run_unchanged([_grant(status="closed")], today=today)[0]["reread"] == n
+    assert _run_unchanged([_grant(due="2026-11-01")], today="2027-01-09")[0]["reread"] == 0
+
+
+def test_one_funders_failed_write_does_not_stop_the_run():
+    class Flaky(FakeDynamo):
+        def update_item(self, **kw):
+            raise RuntimeError("ConditionalCheckFailed")
+
+    entry = {"funder": "Example Fund", "pages": [DELTA["url"]]}
+    read = {"funder_status": "open_deadline", "programs": [
+        prog("Delta Award", "open_deadline", "2027-03-09", "Delta Award due March 9, 2027", DELTA["url"])]}
+    for hashes in ({DELTA["url"]: R.text_hash(DELTA["text"])}, {}):  # unchanged page, then a read one
+        client = Flaky(hashes, grants=[_grant()])
+        s = R.run([entry, entry], apply=True, client=client, bedrock=FakeBedrock([("Delta Award", read)]),
+                  fetch=lambda u: DELTA, score={}, today=TODAY)
+        assert s["failed"] == 2 and client.puts == []
