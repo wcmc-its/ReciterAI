@@ -321,6 +321,25 @@ def test_held_program_from_another_source_is_matched_not_duplicated():
     assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [("same", "manual_url:delta-abc123", {})]
 
 
+def test_reworded_title_on_the_same_page_and_date_is_the_held_grant():
+    res = _result("2027-03-09", title="Delta Award Competition (2027)")
+    [(kind, oid, _)] = R.plan_grants(res, [_held("2027-03-09")], TODAY)
+    assert (kind, oid) == ("same", "funder_page:delta-abc123")
+    # another page or another date: not enough to call it the same grant
+    assert R.plan_grants(res, [_held("2027-04-01")], TODAY)[0][0] == "new"
+    other = {**_held("2027-03-09"), "source_url": "https://fund.example.org/other/"}
+    assert R.plan_grants(res, [other], TODAY)[0][0] == "new"
+
+
+def test_sibling_awards_on_one_page_and_date_stay_separate():
+    """Shields shares most of its title with Elterman, but Elterman is in this read too."""
+    res = _result("2027-03-09", title="Example Shields Research Grant")
+    res["programs"].append({**res["programs"][0], "title": "Example Elterman Research Grant"})
+    assert [a[0] for a in R.plan_grants(res, [], TODAY)] == ["new", "new"]
+    held = corpus_record(**{**_held("2027-03-09"), "title": "Example Elterman Research Grant"})
+    assert [a[0] for a in R.plan_grants(res, [held], TODAY)] == ["new", "same"]
+
+
 def test_source_id_ignores_the_page():
     assert R.make_source_id("Fund", "Delta Award") == R.make_source_id("fund", "delta award")
     assert R.make_source_id("Fund", "Delta Award") != R.make_source_id("Other", "Delta Award")

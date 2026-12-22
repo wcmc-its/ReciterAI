@@ -43,6 +43,7 @@ import urllib.parse
 from datetime import date, timedelta
 
 from pipeline_grants import scoring
+from pipeline_grants.dedupe import norm_tokens
 from pipeline_grants.ingest_submissions import (
     _iso_date, _judge_and_build, _sole_amount, apply_wcm_update, build_opportunity, corpus_record,
     find_held, is_stale, load_corpus, match_tokens,
@@ -405,12 +406,32 @@ def make_source_id(funder: str, title: str) -> str:
     return f"{slugify(title)[:72].strip('-')}-{digest}"
 
 
+def _page_key(url: str) -> str:
+    return re.sub(r"^https?://(?:www\.)?", "", (url or "").lower()).rstrip("/")
+
+
+def find_reworded(corpus: list, opp, claimed: set):
+    """The held row for this program under another wording of its title, or None. The AI words
+    a title a little differently on each read ("Applied Research Grant" / "... Competition"),
+    which ``find_held`` treats as two programs (12-21: 16 of 35 new rows were second copies).
+    Only a row of the same funder, page and deadline that no other program in this read
+    accounts for: sibling awards share a page and a date, and most of a title."""
+    funder = norm_tokens(opp.sponsor)
+    return next((r for r in corpus if r["opportunity_id"] not in claimed
+                 and r["due_date"] == opp.due_date and _page_key(r["source_url"]) == _page_key(opp.source_url)
+                 and norm_tokens(r["sponsor"]) == funder and same_program(r["title"], opp.title)), None)
+
+
 def plan_grants(result: dict, corpus: list, today: str) -> list:
     """Confirmed programs -> actions: ('new', opp) / ('replace', opp, held) /
     ('update', opportunity_id, attrs) / ('same', opportunity_id, attrs). A dated program
     needs a future deadline; a rolling one (open all year) is written with none, status
     ``continuous``. Mutates ``corpus`` so a second program in the run matches the first."""
     actions = []
+    # Rows another program in this read matches by title: never taken for a reworded one.
+    exact = (find_held(corpus, title=p["title"], sponsor=result["funder"], urls=[p.get("page") or ""], today=today,
+                       incoming_dated=p.get("status") != "open_all_year") for p in result["programs"])
+    claimed = {r["opportunity_id"] for r in exact if r}
     for prog in result["programs"]:
         due = prog.get("first_deadline") or ""
         rolling = prog.get("status") == "open_all_year"
@@ -437,6 +458,9 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
         opp.opportunity_id = make_opportunity_id(SOURCE, opp.source_id)
         held = find_held(corpus, title=opp.title, sponsor=result["funder"], urls=[opp.source_url],
                          today=today, incoming_dated=not rolling)
+        if not held and (held := find_reworded(corpus, opp, claimed)):
+            log.info("'%s' matched the held row '%s' (%s)", opp.title, held["title"], held["opportunity_id"])
+        claimed.add(held["opportunity_id"] if held else opp.opportunity_id)
         if held and not is_stale(held, today, incoming_dated=not rolling):
             # Our own rows take this read's honorific call (a re-read can lift a wrong flag).
             attrs = {"is_honorific": {"BOOL": is_honorific(opp)}} if held["source"] == SOURCE else {}
