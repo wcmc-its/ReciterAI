@@ -89,7 +89,7 @@ def test_eventbridge_defines_thirteen_rules(eventbridge_config):
         ("reciterai-cores-daily", "cron(0 5 * * ? *)"),
         ("reciterai-area-signals-daily", "cron(0 9 * * ? *)"),
         ("reciterai-tools-weekly", "cron(30 3 ? * TUE *)"),
-        ("reciterai-funder-registry-weekly", "cron(0 5 ? * SUN *)"),
+        ("reciterai-funder-registry-weekly", "cron(0 10 ? * SUN *)"),
         ("reciterai-funder-pages-monthly", "cron(0 0 1 * ? *)"),
     ],
 )
