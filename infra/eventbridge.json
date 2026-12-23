@@ -221,8 +221,8 @@
     {
       "name": "reciterai-funder-registry-weekly",
       "description": "Funder page registry: weekly ECS Fargate RunTask reading funders' own program pages (pipeline_grants.funder_registry --apply; infra/funder_registry_task_definition.json).",
-      "schedule_expression": "cron(0 5 ? * SUN *)",
-      "schedule_comment": "Sundays 05:00 UTC = Saturday 00:00 EST. Two hours after the daily grants task starts, two hours before SPS's 07:00 UTC nightly reads GRANT# rows. Most funders' pages are unchanged week to week and cost no AI call.",
+      "schedule_expression": "cron(0 10 ? * SUN *)",
+      "schedule_comment": "Sundays 10:00 UTC = 05:00 EST. After SPS's nightly imports (07:00 UTC prod, 07:45 UTC staging, done by about 09:30) and well before the 03:00 UTC daily grants task: a run can take 3.5 hours, and an import must not see half of one. New grants reach SPS in Monday's import. Most funders' pages are unchanged week to week and cost no AI call.",
       "state": "ENABLED",
       "target": {
         "id": "funder-registry-fargate",
