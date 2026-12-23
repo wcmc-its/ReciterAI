@@ -52,6 +52,10 @@ LISTING_READ = {"funder_status": "open_deadline", "status_quote": "", "programs"
 ]}
 
 
+def new_grants(res):
+    return {a[1].title: a[1] for a in R.plan_grants(res, [], TODAY) if a[0] == "new"}
+
+
 def test_quote_must_be_on_the_page():
     assert R.quote_on_page("Deadline:  May 1,\n2027", "x deadline may 1 2027 y")
     assert not R.quote_on_page("due May 2, 2027", "due May 1, 2027")
@@ -95,10 +99,10 @@ def test_listing_claim_is_rejected_when_own_page_disagrees():
     by = {p["title"]: p for p in res["programs"]}
     alpha, beta = by["Alpha Investigator Award (AIA)"], by["Beta Fellowship"]
     assert (alpha["status"], alpha["confirmed"]) == ("invitation_only", False)
-    # Beta has no own page anywhere: it still shows the funder is open, but makes no grant.
-    assert (beta["status"], beta["confirmed"]) == ("open_deadline", False)
+    # Beta has no own page anywhere: the listing gives its deadline with the year, so it counts.
+    assert (beta["status"], beta["confirmed"]) == ("open_deadline", True)
     assert res["status"] == "open_deadline"
-    assert R.plan_grants(res, [], TODAY) == []
+    assert list(new_grants(res)) == ["Beta Fellowship"]
 
 
 def test_listing_claim_confirmed_on_own_page_becomes_a_grant():
@@ -110,9 +114,7 @@ def test_listing_claim_confirmed_on_own_page_becomes_a_grant():
     ])
     res = R.assess_funder("Example Fund", [LISTING], bedrock=br, fetch=lambda u: OWN_OPEN, today=TODAY)
     assert res["status"] == "open_deadline"
-    actions = R.plan_grants(res, [], TODAY)
-    assert [a[0] for a in actions] == ["new"]
-    opp = actions[0][1]
+    opp = new_grants(res)["Alpha Investigator Award (AIA)"]
     assert (opp.source, opp.due_date, opp.source_url, opp.sponsor) == (
         "funder_page", "2027-01-11", OWN_OPEN["url"], "Example Fund")
 
@@ -131,8 +133,8 @@ def test_dated_listing_beats_a_yearless_timeline_on_the_own_page():
     alpha, res = _own_page_says("Submissions open in September; full proposals due mid-January.",
                                 "not_yet_open", "Submissions open in September")
     assert (alpha["status"], alpha["confirmed"], alpha["first_deadline"]) == ("open_deadline", True, "2027-01-11")
-    actions = R.plan_grants(res, [], TODAY)
-    assert [(a[0], a[1].due_date, a[1].source_url) for a in actions] == [("new", "2027-01-11", LISTING["url"])]
+    opp = new_grants(res)[alpha["title"]]
+    assert (opp.due_date, opp.source_url) == ("2027-01-11", LISTING["url"])
 
 
 @pytest.mark.parametrize("text,status,quote", [
@@ -142,10 +144,10 @@ def test_dated_listing_beats_a_yearless_timeline_on_the_own_page():
 def test_own_page_with_a_year_or_closed_still_wins(text, status, quote):
     alpha, res = _own_page_says(text, status, quote)
     assert (alpha["status"], alpha["confirmed"]) == (status, False)
-    assert R.plan_grants(res, [], TODAY) == []
+    assert alpha["title"] not in new_grants(res)
 
 
-def test_own_page_that_does_not_say_leaves_the_listing_claim_unconfirmed():
+def test_own_page_that_does_not_say_leaves_the_dated_listing_to_decide():
     vague = {**OWN_OPEN, "text": "Alpha Investigator Award (AIA). Details to come." + PAD}
     br = FakeBedrock([
         ("Details to come", {"funder_status": "unknown", "programs": [
@@ -153,9 +155,8 @@ def test_own_page_that_does_not_say_leaves_the_listing_claim_unconfirmed():
         ("Our grants.", LISTING_READ),
     ])
     res = R.assess_funder("Example Fund", [LISTING], bedrock=br, fetch=lambda u: vague, today=TODAY)
-    alpha = {p["title"]: p for p in res["programs"]}["Alpha Investigator Award (AIA)"]
-    assert (alpha["status"], alpha["confirmed"]) == ("open_deadline", False)
-    assert res["status"] == "open_deadline" and R.plan_grants(res, [], TODAY) == []
+    assert res["status"] == "open_deadline"
+    assert new_grants(res)["Alpha Investigator Award (AIA)"].eligibility_raw == R.SEE_GUIDELINES
 
 
 def _listed(who, listing=LISTING, read=LISTING_READ):
@@ -167,24 +168,35 @@ def _listed(who, listing=LISTING, read=LISTING_READ):
     return {p["title"]: p for p in res["programs"]}["Beta Fellowship"], res
 
 
-def test_listing_alone_counts_when_it_gives_the_year_and_says_who_may_apply():
+def test_listing_alone_counts_when_it_gives_the_year():
     listing = {**LISTING, "text": LISTING["text"] + " Beta is open to junior faculty at US institutions."}
     beta, res = _listed(["Beta is open to junior faculty at US institutions."], listing)
     assert beta["confirmed"] is True
-    assert [(a[0], a[1].title) for a in R.plan_grants(res, [], TODAY)] == [("new", "Beta Fellowship")]
+    assert new_grants(res)["Beta Fellowship"].eligibility_raw == "Beta is open to junior faculty at US institutions."
 
 
-def test_listing_alone_does_not_count_when_it_does_not_say_who_may_apply():
+def test_listing_that_does_not_say_who_may_apply_points_to_the_guidelines():
     beta, res = _listed(["Beta is open to junior faculty at US institutions."])  # not on the listing
-    assert beta["confirmed"] is False and R.plan_grants(res, [], TODAY) == []
-    assert any("says who may apply" in d for d in res["drops"])
+    assert beta["confirmed"] is True and beta["who"] == []
+    assert new_grants(res)["Beta Fellowship"].eligibility_raw == R.SEE_GUIDELINES
+    assert any("no page says who may apply" in d for d in res["drops"])
 
 
-@pytest.mark.parametrize("own_text,ok", [
+@pytest.mark.parametrize("answer,written", [("unknown", 1), ("no", 0)])
+def test_second_read_still_stops_a_grant_wcm_cannot_apply_to(answer, written):
+    _, res = _listed([])
+    corpus = []
+    actions = [a for a in R.plan_grants(res, corpus, TODAY) if a[1].title == "Beta Fellowship"]
+    br = FakeBedrock([agrees("2027-02-02", wcm_can_apply=answer)])
+    kept, _ = R.check_actions(res, actions, corpus, [LISTING], bedrock=br, fetch=lambda u: None, today=TODAY)
+    assert len(kept) == written
+
+
+@pytest.mark.parametrize("own_text,named", [
     ("Beta Fellowship. Open to junior faculty at US institutions.", True),
     ("Fellowships. Open to junior faculty at US institutions.", False),  # does not name Beta: not its page
 ])
-def test_listing_only_program_may_take_who_from_a_page_that_names_it(own_text, ok):
+def test_listing_only_program_takes_who_only_from_a_page_that_names_it(own_text, named):
     beta_url = "https://fund.example.org/grants/beta-fellowship/"
     listing = {**LISTING, "links": LISTING["links"] + [(beta_url, "Beta Fellowship")]}
     own = {"url": beta_url, "text": own_text + PAD, "links": []}
@@ -192,9 +204,8 @@ def test_listing_only_program_may_take_who_from_a_page_that_names_it(own_text, o
         {"title": "Beta Fellowship", "about": [], "who": ["Open to junior faculty at US institutions."],
          "applicants": ["faculty"], "offer": "research_funding"}]}), ("Our grants.", LISTING_READ)])
     res = R.assess_funder("Example Fund", [listing], bedrock=br, fetch=lambda u: own if u == beta_url else None, today=TODAY)
-    beta = {p["title"]: p for p in res["programs"]}["Beta Fellowship"]
-    assert beta["confirmed"] is ok
-    assert [a[1].title for a in R.plan_grants(res, [], TODAY) if a[0] == "new"] == (["Beta Fellowship"] if ok else [])
+    assert new_grants(res)["Beta Fellowship"].eligibility_raw == (
+        "Open to junior faculty at US institutions." if named else R.SEE_GUIDELINES)
 
 
 def test_listing_alone_does_not_count_without_the_year():

@@ -18,8 +18,10 @@ For each funder:
 4. An open program seen on a page that also lists other programs is read again on its
    own page. If that page says something definite, it wins. If there is no own page, or
    it does not say, the listing counts only when its quote states the deadline's year
-   (a year filled in under the no-year rule does not count) and the listing itself
-   says who may apply; otherwise the program is left out.
+   (a year filled in under the no-year rule does not count); otherwise the program is
+   left out. If neither the listing nor a page naming the program says who may apply, the
+   grant is kept with ``SEE_GUIDELINES`` as its eligibility: that is often only in a PDF or
+   behind a sign-in, and the second read (8) still rules out what WCM can't apply to.
 5. Only a confirmed program becomes a grant: one with a future deadline, or one its own
    page says is open all year (a rolling program; written with no deadline, status
    ``continuous``). A listing alone never confirms a rolling program.
@@ -158,6 +160,7 @@ RESEARCH_MONEY = ("research", "research_training")
 CHECK_BODY_CAP = 80_000       # characters of page text in one second read
 OPEN_STATUSES = ("open_deadline", "open_all_year")
 DESCRIBE_BODY_CAP = 150_000   # characters of page text in one describe read
+SEE_GUIDELINES = "The funder's page does not say who may apply. See its guidelines."
 NOT_A_GRANT = {"job", "in_kind", "contest", "no_money"}
 
 
@@ -469,7 +472,7 @@ def assess_funder(funder: str, pages: list, *, bedrock, fetch, today: str) -> di
         standing = prog.get("year_inferred") and any(
             quote_on_page(prog.get("schedule_quote") or "", p["text"]) for p in pages)
         if done is None and dated and (prog["first_deadline"][:4] in prog["quote"] or standing):
-            programs[i] = {**prog, "confirmed": True, "listing_only": True, "own_pages": cands}  # until describe: must say who may apply
+            programs[i] = {**prog, "confirmed": True, "listing_only": True, "own_pages": cands}
         elif done is None:
             programs[i] = {**prog, "confirmed": False}
             why = "that gives no year" if dated else "as open all year"
@@ -494,9 +497,9 @@ def assess_funder(funder: str, pages: list, *, bedrock, fetch, today: str) -> di
             where = [p for p in pages if p["url"] == done["page"]] + [
                 p for p in ordered if p["url"] in done.get("own_pages", []) and quote_on_page(done["title"], p["text"])]
             if done.get("listing_only") and not passages(done["who"], where, 3):
-                programs[i] = {**done, "confirmed": False}
-                drops.append(f"'{done['title']}': open on a listing; no own page confirms it, and neither the listing nor a page naming it says who may apply, so no grant")
-                continue
+                # What describe found is on some other page, so it may be another program's rule.
+                done = {**done, "who": [], "applicants": []}
+                drops.append(f"'{done['title']}': no page says who may apply; eligibility will say to see the guidelines")
             programs[i] = done
             if done["left_out"]:
                 drops.append(f"'{done['title']}': {done['left_out']}, so no grant")
@@ -570,7 +573,7 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
         opp = build_opportunity(
             {"title": prog["title"], "sponsor": result["funder"], "due_date": due,
              "synopsis": f"{synopsis}\n\nAward: {award}" if award else synopsis,
-             "eligibility_raw": " ".join(prog.get("who") or []),
+             "eligibility_raw": " ".join(prog.get("who") or []) or SEE_GUIDELINES,
              "award_ceiling": award_ceiling(award)},
             url=prog["page"], ingested_at=now_iso())
         opp.source = SOURCE
