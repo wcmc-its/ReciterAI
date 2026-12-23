@@ -128,7 +128,9 @@ def normalize_grantsgov(detail_resp: dict) -> Opportunity:
         number_of_awards=_to_int(syn.get("numberOfAwards")),
         open_date=_parse_detail_date(syn.get("postingDate", "")),
         due_date=_parse_detail_date(syn.get("responseDate") or syn.get("estApplicationResponseDate") or ""),
-        status="forecasted" if data.get("forecast") else "posted",
+        # A posted notice keeps its old `forecast` block, so only a notice with no synopsis
+        # yet is still a forecast.
+        status="forecasted" if data.get("forecast") and not data.get("synopsis") else "posted",
         eligibility_raw=_eligibility_text(syn),
         cfda_list=cfdas,
         ingested_at=now_iso(),

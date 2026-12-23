@@ -37,6 +37,7 @@ import logging
 import re
 
 from utils.dynamodb_helpers import TABLE_NAME, get_dynamo_client
+from utils.iso_clock import now_iso
 
 log = logging.getLogger("pipeline_grants.dedupe")
 
@@ -76,8 +77,9 @@ def scan_grants(client, *, table_name: str = TABLE_NAME) -> list:
         TableName=table_name,
         FilterExpression="begins_with(PK, :g) AND SK = :m",
         ExpressionAttributeValues={":g": {"S": "GRANT#"}, ":m": {"S": "META"}},
-        ProjectionExpression="#oid, #src, #t, sponsor, ingested_at",
-        ExpressionAttributeNames={"#oid": "opportunity_id", "#src": "source", "#t": "title"},
+        ProjectionExpression="#oid, #src, #t, sponsor, ingested_at, #st, due_date",
+        ExpressionAttributeNames={"#oid": "opportunity_id", "#src": "source", "#t": "title",
+                                  "#st": "status"},
     )
     for page in pages:
         for item in page.get("Items", []):
@@ -90,8 +92,16 @@ def scan_grants(client, *, table_name: str = TABLE_NAME) -> list:
                 "title": item.get("title", {}).get("S", ""),
                 "sponsor": item.get("sponsor", {}).get("S", ""),
                 "ingested_at": item.get("ingested_at", {}).get("S", ""),
+                "status": item.get("status", {}).get("S", ""),
+                "due_date": item.get("due_date", {}).get("S", ""),
             })
     return records
+
+
+def is_dead(rec: dict, today: str) -> bool:
+    """Closed, or its due date has passed (the due day itself is still live)."""
+    due = (rec.get("due_date") or "")[:10]
+    return rec.get("status") == "closed" or bool(due and due < today)
 
 
 def _sponsor_buckets(title_group: list) -> list:
@@ -185,9 +195,10 @@ class CorpusKeyIndex:
     """
 
     def __init__(self):
-        self._by_title = {}   # title tokens -> [{"opportunity_id", "source", "sponsor_tokens"}]
+        self._by_title = {}   # title tokens -> [{"opportunity_id", "source", "sponsor_tokens", "dead"}]
 
-    def add(self, *, opportunity_id: str, source: str, title: str, sponsor: str) -> None:
+    def add(self, *, opportunity_id: str, source: str, title: str, sponsor: str,
+            dead: bool = False) -> None:
         tokens = norm_tokens(title)
         if not tokens:
             return
@@ -195,6 +206,7 @@ class CorpusKeyIndex:
             "opportunity_id": opportunity_id,
             "source": source,
             "sponsor_tokens": norm_tokens(sponsor),
+            "dead": dead,
         })
 
     def blocking_id(self, *, opportunity_id: str, source: str, title: str, sponsor: str):
@@ -203,6 +215,10 @@ class CorpusKeyIndex:
         Blocks on the same normalized key — blank sponsor on EITHER side matches any
         sponsor — held by an equal-or-higher-priority source. A key match on the same
         ``opportunity_id`` is a refresh of that record, never a block.
+
+        A dead row never blocks a grants.gov notice: agencies reissue a notice under the
+        same title and a new number, and the expired one would hide its own renewal. Other
+        sources stay blocked, because they also relist grants that really are over.
         """
         tokens = norm_tokens(title)
         if not tokens:
@@ -217,6 +233,8 @@ class CorpusKeyIndex:
                 continue
             if source_rank(rec["source"]) < rank:
                 continue
+            if rec["dead"] and source == "grants_gov":
+                continue
             if best is None or source_rank(rec["source"]) > source_rank(best["source"]):
                 best = rec
         return best["opportunity_id"] if best else None
@@ -225,9 +243,10 @@ class CorpusKeyIndex:
 def load_corpus_key_index(client, table_name: str = TABLE_NAME) -> CorpusKeyIndex:
     """Build the guard index from every persisted GRANT#/META row (paged scan)."""
     index = CorpusKeyIndex()
+    today = now_iso()[:10]
     for rec in scan_grants(client, table_name=table_name):
         index.add(opportunity_id=rec["opportunity_id"], source=rec["source"],
-                  title=rec["title"], sponsor=rec["sponsor"])
+                  title=rec["title"], sponsor=rec["sponsor"], dead=is_dead(rec, today))
     return index
 
 

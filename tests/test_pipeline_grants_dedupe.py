@@ -214,3 +214,27 @@ def test_load_corpus_key_index_scans_grant_meta():
     assert idx.blocking_id(opportunity_id="manual_url:new", source="manual_url",
                            title="The Hartwell Individual Biomedical Research Award",
                            sponsor="") == "grants_gov:1"
+
+
+def test_dead_row_does_not_block_its_grants_gov_renewal():
+    dead_due = _ddb_grant("grants_gov:1", "grants_gov", "Genotyping Resource Access", "NIH")
+    dead_due["due_date"] = {"S": "2020-01-01"}
+    dead_status = _ddb_grant("grants_gov:2", "grants_gov", "Early Phase Drug Trials", "NIH")
+    dead_status["status"] = {"S": "closed"}
+    live = _ddb_grant("grants_gov:3", "grants_gov", "Cancer Moonshot Initiative", "NIH")
+    live["due_date"], live["status"] = {"S": "2099-01-01"}, {"S": "posted"}
+    idx = dd.load_corpus_key_index(_FakeClient([dead_due, dead_status, live]))
+
+    def blocked(source, title):
+        return idx.blocking_id(opportunity_id=f"{source}:new", source=source, title=title, sponsor="NIH")
+    assert blocked("grants_gov", "Genotyping Resource Access") is None
+    assert blocked("grants_gov", "Early Phase Drug Trials") is None
+    assert blocked("grants_gov", "Cancer Moonshot Initiative") == "grants_gov:3"
+    # Another source relisting a finished federal grant is still a duplicate.
+    assert blocked("spin", "Genotyping Resource Access") == "grants_gov:1"
+
+
+def test_due_day_itself_is_still_live():
+    assert dd.is_dead({"status": "posted", "due_date": "2026-12-22"}, "2026-12-22") is False
+    assert dd.is_dead({"status": "posted", "due_date": "2026-12-21"}, "2026-12-22") is True
+    assert dd.is_dead({"status": "posted", "due_date": ""}, "2026-12-22") is False
