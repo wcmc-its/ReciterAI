@@ -183,3 +183,11 @@ def test_normalize_still_prefers_synopsis_when_both_present():
     opp = normalize_grantsgov(detail)
     assert "SHOULD NOT BE USED" not in opp.synopsis
     assert "NOFO" in opp.synopsis
+
+
+def test_normalize_posted_notice_with_old_forecast_is_posted():
+    # Grants.gov keeps the forecast block after the notice posts; 210 open notices were
+    # mislabelled "forecasted" on 2026-12-22.
+    detail = _load()
+    detail["data"]["forecast"] = {"forecastDesc": "old forecast"}
+    assert normalize_grantsgov(detail).status == "posted"

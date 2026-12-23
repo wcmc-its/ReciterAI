@@ -229,3 +229,46 @@ def test_run_ingest_counts_empty_synopsis_without_calling_bedrock(monkeypatch):
     assert summary["kept"] == 1
     assert summary["failed"] == 0            # counted as its own class, not as a failure
     assert judged == ["grants_gov:2"]        # the empty one never reached Bedrock
+
+
+def test_close_ended_closes_only_what_grants_gov_says_is_over(monkeypatch):
+    def rec(oid, source="grants_gov", status="posted", due="2099-01-01"):
+        return {"opportunity_id": oid, "source": source, "status": status, "due_date": due}
+    monkeypatch.setattr(ingest, "scan_grants", lambda client: [
+        rec("grants_gov:listed"), rec("grants_gov:archived"), rec("grants_gov:closed", due=""),
+        rec("grants_gov:open"), rec("grants_gov:norecord"), rec("grants_gov:error"),
+        rec("grants_gov:already", status="closed"), rec("grants_gov:expired", due="2020-01-01"),
+        rec("spin:archived", source="spin"),
+    ])
+    states = {"archived": {"ost": "ARCHIVED"}, "closed": {"ost": "CLOSED"},
+              "open": {"ost": "POSTED"}, "norecord": {}}
+    asked = []
+
+    def _fetch(source_id):
+        asked.append(source_id)
+        if source_id == "error":
+            raise RuntimeError("timeout")
+        return states[source_id]
+    monkeypatch.setattr(ingest.grants_gov, "fetch_opportunity", _fetch)
+    client = MagicMock()
+    assert ingest.close_ended(client, {"listed"}) == 2
+    assert asked == ["archived", "closed", "open", "norecord", "error"]
+    assert [c.kwargs["Key"]["PK"]["S"] for c in client.update_item.call_args_list] == [
+        "GRANT#grants_gov:archived", "GRANT#grants_gov:closed"]
+    assert client.update_item.call_args.kwargs["ExpressionAttributeValues"] == {":closed": {"S": "closed"}}
+
+
+def test_close_ended_runs_on_full_sweeps_only(monkeypatch):
+    monkeypatch.setattr(ingest.grants_gov, "search_opportunities", lambda **kw: {"oppHits": []})
+    monkeypatch.setattr(ingest.scoring, "load_taxonomy", lambda: {"taxonomy_version": "taxonomy_v2", "topics": []})
+    monkeypatch.setattr(ingest.scoring, "build_index", lambda tax: ({}, {}))
+    monkeypatch.setattr(ingest, "BedrockClient", lambda *a, **k: object())
+    monkeypatch.setattr(ingest, "get_dynamo_client", lambda region=None: MagicMock())
+    monkeypatch.setattr(ingest, "put_grants", lambda client, items, **kw: 0)
+    monkeypatch.setattr(ingest, "publish_opportunities_artifact", lambda arts, **kw: {})
+    calls = []
+    monkeypatch.setattr(ingest, "close_ended", lambda client, listed: calls.append(listed) or 7)
+    assert ingest.run(rows=10, keyword="", limit=5)["closed"] == 0
+    assert ingest.run(rows=10, keyword="cancer")["closed"] == 0
+    assert calls == []
+    assert ingest.run(rows=10, keyword="")["closed"] == 7

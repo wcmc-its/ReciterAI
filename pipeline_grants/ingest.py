@@ -7,14 +7,14 @@ import logging
 from itertools import islice
 
 from pipeline_grants import grants_gov, scoring
-from pipeline_grants.dedupe import load_corpus_key_index
+from pipeline_grants.dedupe import is_dead, load_corpus_key_index, scan_grants
 from pipeline_grants.denoise import judge_opportunity, regex_gate
 from pipeline_grants.exclusions import load_excluded_ids
 from pipeline_grants.match_compile import compile_match as _compile_match, load_vocab_or_disable
 from pipeline_grants.normalize import normalize_grantsgov
 from pipeline_grants.persist import build_grant_item, publish_opportunities_artifact, put_grants
 from utils.bedrock_client import BedrockClient
-from utils.dynamodb_helpers import get_dynamo_client
+from utils.dynamodb_helpers import TABLE_NAME, get_dynamo_client
 from utils.event_records import load_thresholds
 from utils.iso_clock import now_iso
 
@@ -25,6 +25,40 @@ log = logging.getLogger("pipeline_grants.ingest")
 # clear the same relevance bar the scorer screens topics on (config/thresholds.json score_floor) —
 # i.e. nothing really fit. Pairs with the is_biomedical_relevant judge gate. See #293.
 _PRIMARY_TOPIC_FLOOR = load_thresholds()["score_floor"]
+
+
+def close_ended(client, listed_ids: set) -> int:
+    """Close held grants.gov rows that Grants.gov itself marks closed or archived.
+
+    A row missing from the open list is only a candidate; its own record decides. One that
+    is still open, returns no record, or fails to load is left alone and asked again next run.
+    """
+    today = now_iso()[:10]
+    closed = 0
+    for rec in scan_grants(client):
+        oid = rec["opportunity_id"]
+        source_id = oid.partition(":")[2]
+        if rec["source"] != "grants_gov" or source_id in listed_ids or is_dead(rec, today):
+            continue
+        try:
+            state = grants_gov.fetch_opportunity(source_id).get("ost")
+            if state not in ("CLOSED", "ARCHIVED"):
+                log.info("not-listed %s: left as %s, Grants.gov says %s", oid, rec["status"], state)
+                continue
+            client.update_item(
+                TableName=TABLE_NAME,
+                Key={"PK": {"S": f"GRANT#{oid}"}, "SK": {"S": "META"}},
+                UpdateExpression="SET #s = :closed",
+                ConditionExpression="attribute_exists(PK)",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":closed": {"S": "closed"}},
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad row must not stop the ingest
+            log.warning("close-check failed %s: %s", oid, exc)
+            continue
+        closed += 1
+        log.info("closed %s: Grants.gov says %s", oid, state)
+    return closed
 
 
 def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool = False,
@@ -38,10 +72,6 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
     # hung item times out fast and is skipped by the per-item guard below.
     bedrock = BedrockClient(read_timeout=90)
     dynamo = get_dynamo_client()
-    # Cross-source duplicate guard: normalized-key index over the persisted corpus so
-    # an opportunity already held by an equal-or-higher-priority source is skipped
-    # before any Bedrock spend (see pipeline_grants/dedupe.py).
-    corpus_index = load_corpus_key_index(dynamo)
     # Off by default: compiling the matcher DSL+query is 2 extra Sonnet calls/grant for data
     # nothing reads until the SPS consumer ships. An empty/failed vocab load leaves vocab=[],
     # which disables compilation for the run (no abort, no wasted Bedrock call).
@@ -51,6 +81,13 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
     # now the page size; `limit` caps total opportunities fetched (None = all) so a run's
     # per-item Bedrock cost stays boundable now that a full sweep is ~2-3k opportunities.
     hits = list(islice(grants_gov.search_all_opportunities(keyword=keyword, rows=rows), limit))
+    # Full sweeps only: in a keyword or --limit run nearly every held row is "not listed".
+    closed = close_ended(dynamo, {str(h["id"]) for h in hits}) if not keyword and limit is None else 0
+    # Cross-source duplicate guard: normalized-key index over the persisted corpus so
+    # an opportunity already held by an equal-or-higher-priority source is skipped
+    # before any Bedrock spend (see pipeline_grants/dedupe.py). Loaded after close_ended,
+    # so a notice closed tonight does not block its renewal.
+    corpus_index = load_corpus_key_index(dynamo)
     excluded = load_excluded_ids()
     pending, artifact = [], []
     kept = failed = persisted = no_synopsis = 0
@@ -124,7 +161,7 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
     persisted += put_grants(dynamo, pending)
     manifest = publish_opportunities_artifact(artifact, run_started_at=run_started_at)
     summary = {"fetched": len(hits), "kept": kept, "failed": failed, "persisted": persisted,
-               "no_synopsis": no_synopsis, "artifact_version": manifest.get("version")}
+               "no_synopsis": no_synopsis, "closed": closed, "artifact_version": manifest.get("version")}
     log.info("ingest summary: %s", summary)
     return summary
 
