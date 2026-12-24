@@ -27,5 +27,6 @@ class Opportunity:
     status: str = ""
     eligibility_raw: str = ""
     offer: str = ""  # funder-page describe read: research_funding / fellowship_or_career_award / prize / ...
+    due_date_kind: dict = field(default_factory=dict)  # DynamoDB attribute, from funder_registry.due_date_kind
     cfda_list: list = field(default_factory=list)
     ingested_at: str = ""

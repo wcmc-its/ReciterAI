@@ -145,7 +145,8 @@ def build_grant_item(opp, dense_scores: dict, *, taxonomy_version: str, judge: d
 # The wcm_* attributes come from WCM's funding emails (ingest_submissions.wcm_attrs); no sweep knows them.
 PRESERVED_ATTRS = ("match_dsl", "match_query", "match_rel", "eligibility",
                    "wcm_internal_deadline", "wcm_sponsor_deadline", "wcm_application_limit",
-                   "wcm_shared_with_ithaca", "wcm_page")
+                   "wcm_shared_with_ithaca", "wcm_page",
+                   "due_date_kind")  # safe to carry over: it names the date it describes
 
 
 def fetch_preserved_attrs(client, keys: list, table_name: str = TABLE_NAME) -> dict:

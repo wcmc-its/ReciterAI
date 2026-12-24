@@ -119,6 +119,16 @@ def test_listing_claim_confirmed_on_own_page_becomes_a_grant():
         "funder_page", "2027-01-11", OWN_OPEN["url"], "Example Fund")
 
 
+def test_own_page_date_never_takes_the_listings_kind():
+    listed = {**LISTING_READ, "programs": [{**p, "first_deadline_kind": "letter of intent"} for p in LISTING_READ["programs"]]}
+    own = prog("Alpha Investigator Award", "open_deadline", "2027-01-11", "Applications due January 11, 2027", OWN_OPEN["url"])
+    own.pop("first_deadline_kind", None)
+    br = FakeBedrock([("Applications due January 11", {"funder_status": "open_deadline", "programs": [own]}),
+                      ("Our grants.", listed)])
+    res = R.assess_funder("Example Fund", [LISTING], bedrock=br, fetch=lambda u: OWN_OPEN, today=TODAY)
+    assert new_grants(res)["Alpha Investigator Award (AIA)"].due_date_kind == {}
+
+
 def _own_page_says(text, status, quote):
     own = {**OWN_OPEN, "text": "Alpha Investigator Award (AIA). " + text + PAD}
     br = FakeBedrock([
@@ -321,6 +331,22 @@ def test_current_program_with_a_moved_date_updates_and_same_date_is_left():
     assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [
         ("update", "funder_page:delta-abc123", {**hon, "due_date": {"S": "2027-03-09"}})]
     assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [("same", "funder_page:delta-abc123", hon)]
+
+
+def test_kind_of_deadline_is_stored_with_the_date_it_describes():
+    def planned(kind, due, corpus, **kw):
+        res = _result(due)
+        res["programs"][0].update(first_deadline_kind=kind, **kw)
+        return R.plan_grants(res, corpus, TODAY)[0]
+
+    loi = {"due_date_kind": {"M": {"date": {"S": "2027-03-09"}, "kind": {"S": "letter of intent"}}}}
+    assert planned("letter of intent", "2027-03-09", [])[1].due_date_kind == loi
+    assert planned("letter of intent", "2027-03-09", [_held("2027-03-09")])[2].items() >= loi.items()
+    assert planned("letter of intent", "2027-03-09", [_held("2027-03-01")])[2].items() >= loi.items()
+    # A guessed year does not move the held date, so its kind is not stored either.
+    assert "due_date_kind" not in planned("letter of intent", "2027-02-01", [_held("2027-03-01")], year_inferred=True)[2]
+    for vague in ("other", None):
+        assert "due_date_kind" not in planned(vague, "2027-03-09", [_held("2027-03-09")])[2]
 
 
 def test_guessed_year_never_replaces_a_held_date(caplog):
