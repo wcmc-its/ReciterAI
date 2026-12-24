@@ -126,14 +126,17 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
                 log.info("no-synopsis-drop %s: empty body", opp.opportunity_id)
                 continue
             verdict = judge_opportunity(opp, bedrock)
+            # A held grant stays whatever the verdict, but carries tonight's: SPS keeps an
+            # off-topic one behind "Include outside medicine". Before the drops below, so a
+            # "not research" is marked too and a later yes clears the mark.
+            if held:
+                apply_wcm_update(dynamo, opp.opportunity_id, {
+                    "is_biomedical_relevant": {"BOOL": verdict.get("is_biomedical_relevant", True)}})
             if not verdict["is_research"]:
                 log.info("llm-drop %s: %s", opp.opportunity_id, verdict["reason"])
                 continue
             if not verdict.get("is_biomedical_relevant", True):
                 log.info("offdomain-drop %s: %s", opp.opportunity_id, verdict["reason"])
-                # A held grant stays, but says so: SPS keeps it behind "Include outside medicine".
-                if held:
-                    apply_wcm_update(dynamo, opp.opportunity_id, {"is_biomedical_relevant": {"BOOL": False}})
                 continue
             dense = scoring.score_grant_text(
                 title=opp.title, synopsis=opp.synopsis, opportunity_id=opp.opportunity_id,

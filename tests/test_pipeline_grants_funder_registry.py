@@ -119,6 +119,16 @@ def test_listing_claim_confirmed_on_own_page_becomes_a_grant():
         "funder_page", "2027-01-11", OWN_OPEN["url"], "Example Fund")
 
 
+def test_own_page_date_never_takes_the_listings_kind():
+    listed = {**LISTING_READ, "programs": [{**p, "first_deadline_kind": "letter of intent"} for p in LISTING_READ["programs"]]}
+    own = prog("Alpha Investigator Award", "open_deadline", "2027-01-11", "Applications due January 11, 2027", OWN_OPEN["url"])
+    own.pop("first_deadline_kind", None)
+    br = FakeBedrock([("Applications due January 11", {"funder_status": "open_deadline", "programs": [own]}),
+                      ("Our grants.", listed)])
+    res = R.assess_funder("Example Fund", [LISTING], bedrock=br, fetch=lambda u: OWN_OPEN, today=TODAY)
+    assert new_grants(res)["Alpha Investigator Award (AIA)"].due_date_kind == {}
+
+
 def _own_page_says(text, status, quote):
     own = {**OWN_OPEN, "text": "Alpha Investigator Award (AIA). " + text + PAD}
     br = FakeBedrock([

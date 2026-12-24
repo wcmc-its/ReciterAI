@@ -385,14 +385,14 @@ def confirm(funder: str, prog: dict, candidates: list, fetch, bedrock, today: st
             if not same_program(p["title"], prog["title"]):
                 continue
             if p["status"] in OPEN_STATUSES:
-                return {**prog, **p, "title": prog["title"], "confirmed": True}
+                return {**prog, "first_deadline_kind": None, **p, "title": prog["title"], "confirmed": True}
             if (p["status"] == "not_yet_open" and prog["status"] == "open_deadline"
                     and prog["first_deadline"][:4] in prog["quote"] and not YEAR.search(p.get("quote") or "")):
                 # A yearless timeline ("submissions open in September") on the own page does not
                 # beat a listing that names this year's deadline (12-18: 5 AES programs lost).
                 return {**prog, "confirmed": True, "own_pages": [url]}
             if p["status"] != "unknown":  # the own page says something definite: it wins
-                return {**prog, **p, "title": prog["title"], "confirmed": False}
+                return {**prog, "first_deadline_kind": None, **p, "title": prog["title"], "confirmed": False}
     return None  # no own page read, or it does not say: still open on the listing, no grant
 
 

@@ -1,4 +1,7 @@
 from unittest.mock import MagicMock
+
+import pytest
+
 import pipeline_grants.ingest as ingest
 
 
@@ -315,6 +318,32 @@ def test_run_ingest_refreshes_a_held_grant_the_judge_rejects(monkeypatch):
     verdicts = [c.kwargs["Key"]["PK"]["S"] for c in client.update_item.call_args_list
                 if c.kwargs["ExpressionAttributeValues"].get(":is_biomedical_relevant") == {"BOOL": False}]
     assert verdicts == ["GRANT#grants_gov:1"]
+
+
+@pytest.mark.parametrize("research,biomedical", [(False, False), (True, True)])
+def test_held_row_carries_tonights_verdict_even_when_dropped(monkeypatch, research, biomedical):
+    # "Not research" is dropped before the off-domain gate, and a later yes can still fall under
+    # the topic floor. Either way the held row must not keep an old verdict.
+    monkeypatch.setattr(ingest.grants_gov, "search_opportunities", lambda **kw: {"oppHits": [{"id": "1"}]})
+    monkeypatch.setattr(ingest.grants_gov, "fetch_opportunity",
+                        lambda oid: {"id": oid, "opportunityTitle": "Study",
+                                     "synopsis": {"synopsisDesc": "research", "responseDate": "Oct 19, 2099 12:00:00 AM EDT"}})
+    monkeypatch.setattr(ingest.scoring, "load_taxonomy", lambda: {"taxonomy_version": "taxonomy_v2", "topics": []})
+    monkeypatch.setattr(ingest.scoring, "build_index", lambda tax: ({}, {}))
+    monkeypatch.setattr(ingest.scoring, "score_grant_text", lambda **kw: {"t": {"score": 0.1, "rationale": "r"}})
+    monkeypatch.setattr(ingest, "BedrockClient", lambda *a, **k: object())
+    monkeypatch.setattr(ingest, "judge_opportunity", lambda opp, bedrock: {
+        "is_research": research, "is_biomedical_relevant": biomedical, "reason": "", "appeal_by_stage": {}})
+    client = _client_holding("GRANT#grants_gov:1")
+    monkeypatch.setattr(ingest, "get_dynamo_client", lambda region=None: client)
+    monkeypatch.setattr(ingest, "put_grants", lambda client, items, **kw: len(items))
+    monkeypatch.setattr(ingest, "publish_opportunities_artifact", lambda arts, **kw: {})
+
+    summary = ingest.run(rows=10, keyword="", limit=1)
+    assert (summary["refreshed"], summary["kept"], summary["failed"]) == (1, 0, 0)
+    stored = [v[":is_biomedical_relevant"] for c in client.update_item.call_args_list
+              if ":is_biomedical_relevant" in (v := c.kwargs["ExpressionAttributeValues"])]
+    assert stored == [{"BOOL": biomedical}]
 
 
 def test_refresh_held_keeps_text_and_judgements_but_clears_a_dropped_deadline():
