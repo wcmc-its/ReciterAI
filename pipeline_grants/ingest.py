@@ -4,6 +4,7 @@ Run: python -m pipeline_grants.ingest --rows 200 --keyword ""
 """
 import argparse
 import logging
+from datetime import date, timedelta
 from itertools import islice
 
 from pipeline_grants import grants_gov, scoring
@@ -27,14 +28,21 @@ log = logging.getLogger("pipeline_grants.ingest")
 # i.e. nothing really fit. Pairs with the is_biomedical_relevant judge gate. See #293.
 _PRIMARY_TOPIC_FLOOR = load_thresholds()["score_floor"]
 
+# A notice that is off the open list and has no record is withdrawn, but one empty reply is not
+# proof. ``ingested_at`` is renewed every night the notice is listed, so it says when we last saw it.
+_WITHDRAWN_AFTER_DAYS = 7
+
 
 def close_ended(client, listed_ids: set) -> int:
-    """Close held grants.gov rows that Grants.gov itself marks closed or archived.
+    """Close held grants.gov rows that Grants.gov marks closed or archived, or has withdrawn.
 
     A row missing from the open list is only a candidate; its own record decides. One that
-    is still open, returns no record, or fails to load is left alone and asked again next run.
+    is still open or fails to load is left alone and asked again next run. So is one with no
+    record, until it has been gone for ``_WITHDRAWN_AFTER_DAYS``: left open for good, a
+    withdrawn notice blocks the one that replaced it (same title, new number).
     """
     today = now_iso()[:10]
+    gone_since = (date.fromisoformat(today) - timedelta(days=_WITHDRAWN_AFTER_DAYS)).isoformat()
     closed = 0
     for rec in scan_grants(client):
         oid = rec["opportunity_id"]
@@ -43,7 +51,8 @@ def close_ended(client, listed_ids: set) -> int:
             continue
         try:
             state = grants_gov.fetch_opportunity(source_id).get("ost")
-            if state not in ("CLOSED", "ARCHIVED"):
+            withdrawn = state is None and rec["ingested_at"][:10] < gone_since
+            if state not in ("CLOSED", "ARCHIVED") and not withdrawn:
                 log.info("not-listed %s: left as %s, Grants.gov says %s", oid, rec["status"], state)
                 continue
             client.update_item(
@@ -58,7 +67,7 @@ def close_ended(client, listed_ids: set) -> int:
             log.warning("close-check failed %s: %s", oid, exc)
             continue
         closed += 1
-        log.info("closed %s: Grants.gov says %s", oid, state)
+        log.info("closed %s: Grants.gov says %s", oid, state or "nothing, withdrawn")
     return closed
 
 

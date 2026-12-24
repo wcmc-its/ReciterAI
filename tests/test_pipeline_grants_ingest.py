@@ -235,16 +235,19 @@ def test_run_ingest_counts_empty_synopsis_without_calling_bedrock(monkeypatch):
 
 
 def test_close_ended_closes_only_what_grants_gov_says_is_over(monkeypatch):
-    def rec(oid, source="grants_gov", status="posted", due="2099-01-01"):
-        return {"opportunity_id": oid, "source": source, "status": status, "due_date": due}
+    def rec(oid, source="grants_gov", status="posted", due="2099-01-01", seen="2026-12-23"):
+        return {"opportunity_id": oid, "source": source, "status": status, "due_date": due,
+                "ingested_at": f"{seen}T04:00:00Z"}
+    monkeypatch.setattr(ingest, "now_iso", lambda: "2026-12-24T03:00:00Z")
     monkeypatch.setattr(ingest, "scan_grants", lambda client: [
         rec("grants_gov:listed"), rec("grants_gov:archived"), rec("grants_gov:closed", due=""),
-        rec("grants_gov:open"), rec("grants_gov:norecord"), rec("grants_gov:error"),
+        rec("grants_gov:open", seen="2026-06-22"), rec("grants_gov:norecord", seen="2026-12-17"),
+        rec("grants_gov:withdrawn", seen="2026-12-16"), rec("grants_gov:error", seen="2026-06-22"),
         rec("grants_gov:already", status="closed"), rec("grants_gov:expired", due="2020-01-01"),
         rec("spin:archived", source="spin"),
     ])
     states = {"archived": {"ost": "ARCHIVED"}, "closed": {"ost": "CLOSED"},
-              "open": {"ost": "POSTED"}, "norecord": {}}
+              "open": {"ost": "POSTED"}, "norecord": {}, "withdrawn": {}}
     asked = []
 
     def _fetch(source_id):
@@ -254,10 +257,10 @@ def test_close_ended_closes_only_what_grants_gov_says_is_over(monkeypatch):
         return states[source_id]
     monkeypatch.setattr(ingest.grants_gov, "fetch_opportunity", _fetch)
     client = MagicMock()
-    assert ingest.close_ended(client, {"listed"}) == 2
-    assert asked == ["archived", "closed", "open", "norecord", "error"]
+    assert ingest.close_ended(client, {"listed"}) == 3
+    assert asked == ["archived", "closed", "open", "norecord", "withdrawn", "error"]
     assert [c.kwargs["Key"]["PK"]["S"] for c in client.update_item.call_args_list] == [
-        "GRANT#grants_gov:archived", "GRANT#grants_gov:closed"]
+        "GRANT#grants_gov:archived", "GRANT#grants_gov:closed", "GRANT#grants_gov:withdrawn"]
     assert client.update_item.call_args.kwargs["ExpressionAttributeValues"] == {":closed": {"S": "closed"}}
 
 

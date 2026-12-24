@@ -46,11 +46,11 @@ def _scoring_stub(**kwargs):
     return {"skin_cancer": {"score": 0.9, "rationale": "dermatology research"}}
 
 
-def _process(monkeypatch, corpus):
-    monkeypatch.setattr(mod, "fetch_page_text", lambda url: "Research grants page text " * 40)
+def _process(monkeypatch, corpus, url=URL, final=None):
+    monkeypatch.setattr(mod, "fetch_submitted_page", lambda url: (final or url, "Research grants page text " * 40))
     monkeypatch.setattr(mod.scoring, "score_grant_text", lambda **kw: _scoring_stub(**kw))
     return mod.process_submission(
-        {"sk": "2026-07-06T12:00:00.000Z#ab12cd34", "url": URL},
+        {"sk": "2026-07-06T12:00:00.000Z#ab12cd34", "url": url},
         bedrock=_FakeBedrock(), taxonomy={}, taxonomy_version="taxonomy_v2",
         int_to_id={}, id_to_int={}, corpus=corpus,
     )
@@ -96,8 +96,19 @@ def test_process_submission_keeps_research_drops_travel_expired_and_dup(monkeypa
     assert corpus[-1]["opportunity_id"] == outcome["produced"][0]
 
 
+def test_a_newsletter_link_is_stored_as_the_page_it_leads_to(monkeypatch):
+    mailer = "https://click.email.example.org/?qs=reader-token"
+    item = _process(monkeypatch, [], url=mailer, final="https://acme.org/grants?id=7")["items"][0]
+    assert item["source_url"]["S"] == "https://acme.org/grants?id=7"
+    # The id still comes from the submitted link, so submitting it again makes no second grant.
+    title = item["title"]["S"]
+    assert item["opportunity_id"]["S"].endswith(mod.make_submission_source_id(title, mailer))
+    # On the same site the submitted link stands, with the part of the page it points to.
+    assert mod._page_address("https://acme.org/g#two", "https://acme.org/grants/") == "https://acme.org/g#two"
+
+
 def test_process_submission_rejects_when_nothing_survives(monkeypatch):
-    monkeypatch.setattr(mod, "fetch_page_text", lambda url: "text " * 200)
+    monkeypatch.setattr(mod, "fetch_submitted_page", lambda url: (url, "text " * 200))
     monkeypatch.setattr(
         mod, "extract_programs",
         lambda text, url, bedrock: [{"title": "Old Award", "due_date": "2020-01-01", "synopsis": "s"}],
@@ -114,7 +125,7 @@ def test_process_submission_rejects_when_nothing_survives(monkeypatch):
 def test_process_submission_rejects_on_guarded_fetch_failure(monkeypatch):
     def blocked(url):
         raise FetchRejected("ssrf_blocked", "resolves to non-public 10.0.0.5")
-    monkeypatch.setattr(mod, "fetch_page_text", blocked)
+    monkeypatch.setattr(mod, "fetch_submitted_page", blocked)
     outcome = mod.process_submission(
         {"sk": "s", "url": "https://internal.example.org"}, bedrock=None, taxonomy={},
         taxonomy_version="v", int_to_id={}, id_to_int={}, corpus=[],
@@ -280,6 +291,7 @@ def _run(monkeypatch, details, corpus=None, url="https://acme.org/scholars", pag
         return "page"
     monkeypatch.setattr(mod, "now_iso", lambda: TODAY + "T12:00:00Z")
     monkeypatch.setattr(mod, "fetch_page_text", fetch)
+    monkeypatch.setattr(mod, "fetch_submitted_page", lambda u: (u, fetch(u)))
     monkeypatch.setattr(mod, "extract_programs", lambda *a: page)
     monkeypatch.setattr(mod.scoring, "score_grant_text", lambda **kw: _scoring_stub(**kw))
     return mod.process_submission(
