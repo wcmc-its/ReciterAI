@@ -12,9 +12,10 @@ Input and output are private files kept outside this repo:
 A funder we could not read, or whose AI call failed, gets no pages and a note saying
 why. It is never guessed. Re-running with the same --out keeps the funders that have
 pages and retries the rest. ``--refresh`` re-finds every funder instead (the monthly run):
-a funder the finder now finds nothing for keeps its old pages, and blocked funders are
-not touched. It does re-read one page of each blocked funder and lists the ones that now
-read as "BLOCKED BUT READABLE"; the flag also means "held by hand", so it is never removed.
+what the finder finds is added to the pages a funder has, because many of those were chosen
+by hand. An old page goes only when its site says it is gone. Blocked funders are not
+touched. It does re-read one page of each blocked funder and lists the ones that now read
+as "BLOCKED BUT READABLE"; the flag also means "held by hand", so it is never removed.
 
     python -m pipeline_grants.funder_pages --sites sites.json --out registry.json
     python -m pipeline_grants.funder_pages --sites s3://.../registry.json --out s3://.../registry.json --refresh
@@ -35,7 +36,8 @@ log = logging.getLogger("pipeline_grants.funder_pages")
 
 MAX_FETCHES = 12   # pages read per funder while collecting links
 MAX_LINKS = 200    # candidates shown to the AI
-MAX_PAGES = 10     # pages kept per funder
+MAX_PAGES = 10     # pages the AI may pick per funder
+MAX_KEPT = 20      # a monthly run adds pages only up to this many; the ones a funder has all stay
 HUB_SCORE = 2      # a page at least this grant-like is trusted to link to programs by name alone
 
 # Matched against the link's path and text, lower-cased, with punctuation as spaces.
@@ -183,6 +185,31 @@ def find_pages(entry: dict, *, bedrock, fetch) -> dict:
     return out
 
 
+def merge_pages(old: list, found: list, fetch) -> list:
+    """A funder's pages, then the newly found ones that are not among them, up to ``MAX_KEPT``.
+
+    The old come first: the weekly reader drops the last pages when the text is too long.
+    They are never edited, and go only on a 404 or 410. Any other failure, a redirect or the
+    same text on every page can be a site's bad day."""
+    pages, seen = [], set()
+
+    def keys(url, page):
+        return {page_key(url)} | ({page_key(page["url"]), text_hash(page["text"])} if page else set())
+
+    for url in old:
+        page = fetch(url)
+        if page is None and re.search(r"HTTP (404|410) ", getattr(fetch, "errors", {}).get(url, "")):
+            continue
+        seen |= keys(url, page)
+        pages.append(url)
+    for url in found:
+        new = keys(url, fetch(url))
+        if len(pages) < MAX_KEPT and not new & seen:
+            seen |= new
+            pages.append(url)
+    return pages
+
+
 def retest_blocked(entry: dict, fetch):
     """The URL that now reads for a blocked funder (its first page, else its site), or None.
     Report only: ``blocked`` also means held by hand, so a person decides."""
@@ -199,8 +226,8 @@ def main(argv=None) -> int:
     p.add_argument("--sites", required=True, help="JSON file or s3:// URI: [{funder, site, hints}]")
     p.add_argument("--out", required=True, help="registry JSON to write, local path or s3:// URI")
     p.add_argument("--refresh", action="store_true",
-                   help="re-find every funder's pages (monthly run); a funder the finder now finds "
-                        "no pages for keeps its old ones; blocked funders are left as they are")
+                   help="re-find every funder's pages (monthly run) and add them to the ones it has; "
+                        "blocked funders are left as they are")
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args(argv)
     sites = read_json(a.sites)
@@ -225,13 +252,15 @@ def main(argv=None) -> int:
             return
         if not a.refresh and old.get("pages"):
             return
+        fetch = Fetcher()
         try:
-            r = find_pages(entry, bedrock=bedrock, fetch=Fetcher())
+            r = find_pages(entry, bedrock=bedrock, fetch=fetch)
         except Exception as exc:  # noqa: BLE001 - one bad site must not lose the others' results
             log.exception("failed: %s", entry["funder"])
             r = {"funder": entry["funder"], "pages": [], "note": f"error: {str(exc)[:150]}", "fetched": 0}
-        if a.refresh:  # keep what the registry knows (site, hints, mail domains); old pages unless new ones were found
-            r = {**old, **entry, **r, "pages": r["pages"] or old.get("pages") or entry.get("pages") or []}
+        if a.refresh:  # keep what the registry knows (site, hints, mail domains, pages)
+            known = old.get("pages") or entry.get("pages") or []
+            r = {**old, **entry, **r, "pages": merge_pages(known, r["pages"], fetch) if r["pages"] else known}
         have[entry["funder"]] = r
         log.info("%s: %d page(s) %s", r["funder"], len(r["pages"]), r["note"])
 

@@ -1,5 +1,5 @@
 {
-  "$schema_note": "ECS Fargate task definition for the MONTHLY FUNDER PAGE FINDER (funder_pages --refresh). Scheduled by EventBridge rule `reciterai-funder-pages-monthly`. Re-finds every funder's pages in the registry and writes the registry back: a funder the finder now finds nothing for keeps its old pages; blocked funders are not touched.",
+  "$schema_note": "ECS Fargate task definition for the MONTHLY FUNDER PAGE FINDER (funder_pages --refresh). Scheduled by EventBridge rule `reciterai-funder-pages-monthly`. Re-finds every funder's pages in the registry and writes the registry back: new pages are added to the ones a funder has, and an old page goes only when its site says it is gone; blocked funders are not touched.",
   "family": "reciterai-funder-pages",
   "networkMode": "awsvpc",
   "requiresCompatibilities": [
