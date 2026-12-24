@@ -1,3 +1,5 @@
+import pytest
+
 from pipeline_grants.models import Opportunity
 from pipeline_grants.denoise import regex_gate
 
@@ -28,3 +30,24 @@ def test_excludes_expired_due_date():
 def test_continuous_with_no_due_date_is_kept():
     kept, reason = regex_gate(_opp(due_date="", status="continuous"))
     assert kept is True
+
+
+@pytest.mark.parametrize("title", [
+    "Shared Instrumentation Grant (SIG) Program (S10 Clinical Trial Not Allowed)",
+    "Small Instruments and Modern Equipment for Shared-use Biomedical Research Facilities and "
+    "Resources (S15 Clinical Trial Not Allowed)",
+    "Major Research Instrumentation Program: (MRI)",
+])
+def test_keeps_shared_instrument_programs(title):
+    assert regex_gate(_opp(title=title)) == (True, "")
+    assert regex_gate(_opp(title=title, due_date="2000-01-01"))[0] is False  # still expires
+
+
+@pytest.mark.parametrize("title", [
+    "Limited Competition: Instrumentation Grant Program for Resource-Limited Institutions (S10 - "
+    "Clinical Trial Not Allowed)",
+    "Harvest to Hallways: National School Lunch Program, Equipment Assistance Grants",
+    "Oceanographic Facilities and Equipment Support",
+])
+def test_still_excludes_other_equipment_awards(title):
+    assert regex_gate(_opp(title=title))[0] is False

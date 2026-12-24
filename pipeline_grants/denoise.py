@@ -19,10 +19,21 @@ _EXCLUDE_TYPE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Shared-equipment programs a medical college applies to: NIH S10 and S15, and NSF's Major Research
+# Instrumentation. Matched by program, not notice number, so a renewal is kept too. The filter above
+# drops them on "instrumentation" or "equipment", and the judge calls them equipment, not research.
+_INSTRUMENT_PROGRAM_RE = re.compile(r"\(S1[05]\b|^major research instrumentation\b", re.IGNORECASE)
+_LOW_RESOURCE_RE = re.compile(r"\bresource-limited institutions\b", re.IGNORECASE)
+
+
+def is_instrument_program(opp: Opportunity) -> bool:
+    title = (opp.title or "").strip()
+    return bool(_INSTRUMENT_PROGRAM_RE.search(title)) and not _LOW_RESOURCE_RE.search(title)
+
 
 def regex_gate(opp: Opportunity):
     """Return (kept, reason). reason is '' when kept."""
-    if _EXCLUDE_TYPE_RE.search(opp.title or ""):
+    if _EXCLUDE_TYPE_RE.search(opp.title or "") and not is_instrument_program(opp):
         return False, "excluded type (regex)"
     if opp.due_date and opp.status != "continuous":
         # ISO dates compare lexicographically; now_iso() is "YYYY-MM-DD...Z".
@@ -250,11 +261,12 @@ def judge_opportunity(opp: Opportunity, bedrock) -> dict:
         system=_JUDGE_SYSTEM,
     )
     appeal_in = raw.get("appeal_by_stage") or {}
+    keep = is_instrument_program(opp)  # overrides both verdicts, see _INSTRUMENT_PROGRAM_RE
     return {
-        "is_research": bool(raw.get("is_research", False)),
+        "is_research": keep or bool(raw.get("is_research", False)),
         # Fail-open: only an explicit False drops the grant (see ingest gate). A missing
         # field keeps it, so a judge reply that omits the key never nukes recall.
-        "is_biomedical_relevant": bool(raw.get("is_biomedical_relevant", True)),
+        "is_biomedical_relevant": keep or bool(raw.get("is_biomedical_relevant", True)),
         "reason": raw.get("reason", "") or "",
         "appeal_by_stage": {s: float(appeal_in.get(s, 0.0) or 0.0) for s in _STAGES},
         "eligibility": _clean_eligibility(raw.get("eligibility"), SONNET_MODEL),

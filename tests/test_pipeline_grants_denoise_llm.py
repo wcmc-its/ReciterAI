@@ -13,9 +13,9 @@ class _FakeBedrock:
         return self.payload
 
 
-def _opp():
+def _opp(title="R01 Research"):
     return Opportunity(opportunity_id="grants_gov:1", source="grants_gov", source_id="1",
-                       source_url="http://x", sponsor="NIH", title="R01 Research",
+                       source_url="http://x", sponsor="NIH", title=title,
                        synopsis="A substantive research program.", award_ceiling=600000)
 
 
@@ -34,6 +34,13 @@ def test_judge_flags_off_domain_grant():
     verdict = judge_opportunity(_opp(), _FakeBedrock({"is_research": True, "is_biomedical_relevant": False}))
     assert verdict["is_research"] is True
     assert verdict["is_biomedical_relevant"] is False
+
+
+def test_judge_cannot_drop_a_shared_instrument_program():
+    no = {"is_research": False, "is_biomedical_relevant": False, "reason": "equipment award"}
+    verdict = judge_opportunity(_opp("Major Research Instrumentation Program: (MRI)"), _FakeBedrock(no))
+    assert verdict["is_research"] is True and verdict["is_biomedical_relevant"] is True
+    assert judge_opportunity(_opp("Equipment Assistance Grants"), _FakeBedrock(no))["is_research"] is False
 
 
 def test_judge_coerces_missing_fields():
