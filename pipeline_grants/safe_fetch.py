@@ -31,7 +31,7 @@ MAX_BYTES = 2 * 1024 * 1024
 MAX_PDF_BYTES = 10 * 1024 * 1024  # a cut-off PDF can't be opened, so a larger one is refused
 MAX_PDF_PAGES = 40
 TIMEOUT_S = 15
-MAX_REDIRECTS = 3
+MAX_REDIRECTS = 5
 MIN_TEXT_CHARS = 500  # thinner than this = JS-rendered or empty; reject with reason
 
 _PDF = "application/pdf"
@@ -50,6 +50,17 @@ class FetchRejected(Exception):
     def __init__(self, code: str, detail: str):
         self.code = code
         super().__init__(f"{code}: {detail}")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """``urlopen`` follows redirects by itself, past the guard. Refusing here makes a redirect
+    surface as an HTTPError, which ``_get`` follows one checked hop at a time."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_open = urllib.request.build_opener(_NoRedirect).open
 
 
 def _require_public_https(url: str) -> str:
@@ -85,6 +96,12 @@ def pdf_text(raw: bytes) -> str:
         raise FetchRejected("pdf_unreadable", f"{type(exc).__name__}: {exc}") from exc
 
 
+def _next_hop(current: str, location: str) -> str:
+    """Where a redirect leads. Some sites bounce through http:// on the way to their own
+    https:// page, so ask for https straight away."""
+    return re.sub(r"^http://", "https://", urllib.parse.urljoin(current, location), flags=re.I)
+
+
 def _get(url: str, *, accepted=_ACCEPTED_TYPES, obey_robots: bool = False):
     """Guarded GET -> (final_url, content_type, body). Every redirect hop is re-validated,
     and with ``obey_robots`` each hop must also be allowed by its host's robots.txt."""
@@ -98,7 +115,7 @@ def _get(url: str, *, accepted=_ACCEPTED_TYPES, obey_robots: bool = False):
         request = urllib.request.Request(current, headers={"User-Agent": _USER_AGENT})
         try:
             # Cookies/auth are never attached: a bare opener per hop, no CookieJar.
-            with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+            with _open(request, timeout=TIMEOUT_S) as response:
                 content_type = response.headers.get_content_type()
                 if content_type not in accepted:
                     raise FetchRejected("content_type_unsupported", f"{content_type} at {current}")
@@ -116,7 +133,7 @@ def _get(url: str, *, accepted=_ACCEPTED_TYPES, obey_robots: bool = False):
                 location = exc.headers.get("Location")
                 if not location:
                     raise FetchRejected("fetch_failed", f"redirect without Location at {current}") from exc
-                current = urllib.parse.urljoin(current, location)
+                current = _next_hop(current, location)
                 continue
             raise FetchRejected("fetch_failed", f"HTTP {exc.code} at {current}") from exc
         except OSError as exc:  # URLError, socket timeout, TLS failure
@@ -136,7 +153,12 @@ def _page_text(content_type: str, body: str, url: str) -> str:
 
 
 def fetch_page_text(url: str) -> str:
-    """Fetch ``url`` under the guard and return its visible text.
+    """The text half of ``fetch_submitted_page``."""
+    return fetch_submitted_page(url)[1]
+
+
+def fetch_submitted_page(url: str) -> tuple:
+    """Fetch ``url`` under the guard; returns (final_url, visible text).
 
     Raises FetchRejected with code ``https_required`` / ``invalid_url`` /
     ``ssrf_blocked`` / ``too_many_redirects`` / ``content_type_unsupported`` /
@@ -146,7 +168,7 @@ def fetch_page_text(url: str) -> str:
     like a browser would. Scheduled reading uses ``fetch_page``, which obeys it.
     """
     final, content_type, body = _get(url)
-    return _page_text(content_type, body, final)
+    return final, _page_text(content_type, body, final)
 
 
 # Scheduled reads only. One answer per host for the life of the process (a weekly run).

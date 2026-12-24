@@ -31,9 +31,9 @@ and the Scholars Profile System silently falls back to prose-regex eligibility f
 
 ## Per-submission flow
 
-1. **Guarded fetch** (`safe_fetch.fetch_page_text`): https-only, public-IP-only DNS
+1. **Guarded fetch** (`safe_fetch.fetch_submitted_page`): https-only, public-IP-only DNS
    (rejects loopback/RFC1918/link-local/metadata/CGNAT), redirects re-validated per
-   hop (max 3), 15 s / 2 MB caps, text content only, tags stripped. JS-rendered pages
+   hop (max 5), 15 s / 2 MB caps, text content only, tags stripped. JS-rendered pages
    come back too thin and reject as `content_too_thin` — that's the known ceiling
    (no headless browser in v1); the submitter sees the reason and can escalate.
 2. **Extraction** (Sonnet): one page → 1..N named programs (title, sponsor, synopsis,

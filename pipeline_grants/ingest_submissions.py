@@ -51,7 +51,7 @@ from pipeline_grants.dedupe import delete_grant_items, norm_tokens
 from pipeline_grants.denoise import judge_opportunity
 from pipeline_grants.models import Opportunity, make_opportunity_id
 from pipeline_grants.persist import build_grant_item, put_grants
-from pipeline_grants.safe_fetch import FetchRejected, fetch_page_text
+from pipeline_grants.safe_fetch import FetchRejected, fetch_page_text, fetch_submitted_page
 from pipeline_grants.wcm_curated import slugify
 from utils.bedrock_client import BedrockClient, SONNET_MODEL
 from utils.dynamodb_helpers import TABLE_NAME, get_dynamo_client
@@ -121,15 +121,26 @@ def _iso_date(value) -> str:
     return value
 
 
-def build_opportunity(program: dict, *, url: str, ingested_at: str) -> Opportunity:
+def _page_address(url: str, final: str) -> str:
+    """The address to show for a page. A newsletter's links go through its mailer, which counts
+    clicks per reader and stops working one day, so a link that lands on another site is
+    replaced by the page it lands on. On the same site the submitted link stands."""
+    host = lambda u: urllib.parse.urlsplit(u).hostname  # noqa: E731
+    return url if host(final) == host(url) else final
+
+
+def build_opportunity(program: dict, *, url: str, ingested_at: str, page_url: str = "") -> Opportunity:
+    """``url`` as submitted makes the id, so a link submitted twice gives the same id;
+    ``page_url`` is where it led, when that is another site."""
     title = program.get("title", "").strip()
-    sponsor = (program.get("sponsor") or "").strip() or (urllib.parse.urlparse(url).hostname or "")
+    page_url = page_url or url
+    sponsor = (program.get("sponsor") or "").strip() or (urllib.parse.urlparse(page_url).hostname or "")
     source_id = make_submission_source_id(title, url)
     return Opportunity(
         opportunity_id=make_opportunity_id(SOURCE, source_id),
         source=SOURCE,
         source_id=source_id,
-        source_url=url,
+        source_url=page_url,
         sponsor=sponsor,
         title=title,
         synopsis=(program.get("synopsis") or "").strip(),
@@ -489,7 +500,7 @@ def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to
 
     url = sub["url"]
     try:
-        text = fetch_page_text(url)
+        final, text = fetch_submitted_page(url)
     except FetchRejected as exc:
         return from_email() if described else _rejected(str(exc))
 
@@ -501,7 +512,7 @@ def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to
     ingested_at = now_iso()
     kept, drops = [], []
     for program in programs:
-        opp = build_opportunity(program, url=url, ingested_at=ingested_at)
+        opp = build_opportunity(program, url=url, ingested_at=ingested_at, page_url=_page_address(url, final))
         if opp.due_date and opp.due_date < today:
             drops.append(f"'{opp.title}': expired deadline {opp.due_date}")
             continue
