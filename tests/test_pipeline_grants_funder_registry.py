@@ -323,6 +323,22 @@ def test_current_program_with_a_moved_date_updates_and_same_date_is_left():
     assert R.plan_grants(_result("2027-03-09"), corpus, TODAY) == [("same", "funder_page:delta-abc123", hon)]
 
 
+def test_kind_of_deadline_is_stored_with_the_date_it_describes():
+    def planned(kind, due, corpus, **kw):
+        res = _result(due)
+        res["programs"][0].update(first_deadline_kind=kind, **kw)
+        return R.plan_grants(res, corpus, TODAY)[0]
+
+    loi = {"due_date_kind": {"M": {"date": {"S": "2027-03-09"}, "kind": {"S": "letter of intent"}}}}
+    assert planned("letter of intent", "2027-03-09", [])[1].due_date_kind == loi
+    assert planned("letter of intent", "2027-03-09", [_held("2027-03-09")])[2].items() >= loi.items()
+    assert planned("letter of intent", "2027-03-09", [_held("2027-03-01")])[2].items() >= loi.items()
+    # A guessed year does not move the held date, so its kind is not stored either.
+    assert "due_date_kind" not in planned("letter of intent", "2027-02-01", [_held("2027-03-01")], year_inferred=True)[2]
+    for vague in ("other", None):
+        assert "due_date_kind" not in planned(vague, "2027-03-09", [_held("2027-03-09")])[2]
+
+
 def test_guessed_year_never_replaces_a_held_date(caplog):
     corpus, res = [_held("2027-03-01")], _result("2027-02-01")
     res["programs"][0]["year_inferred"] = True

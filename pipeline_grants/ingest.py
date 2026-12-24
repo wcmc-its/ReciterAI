@@ -10,6 +10,7 @@ from pipeline_grants import grants_gov, scoring
 from pipeline_grants.dedupe import is_dead, load_corpus_key_index, scan_grants
 from pipeline_grants.denoise import judge_opportunity, regex_gate
 from pipeline_grants.exclusions import load_excluded_ids
+from pipeline_grants.ingest_submissions import apply_wcm_update
 from pipeline_grants.match_compile import compile_match as _compile_match, load_vocab_or_disable
 from pipeline_grants.normalize import normalize_grantsgov
 from pipeline_grants.persist import build_grant_item, publish_opportunities_artifact, put_grants, refresh_held
@@ -102,7 +103,8 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
                 continue
             # Before any check below: they decide whether to ADD a grant. One we already hold
             # must follow its source even when tonight's verdict is no, or it goes stale.
-            refreshed += refresh_held(dynamo, opp)
+            held = refresh_held(dynamo, opp)
+            refreshed += held
             duplicate_of = corpus_index.blocking_id(
                 opportunity_id=opp.opportunity_id, source=opp.source,
                 title=opp.title, sponsor=opp.sponsor)
@@ -129,6 +131,9 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
                 continue
             if not verdict.get("is_biomedical_relevant", True):
                 log.info("offdomain-drop %s: %s", opp.opportunity_id, verdict["reason"])
+                # A held grant stays, but says so: SPS keeps it behind "Include outside medicine".
+                if held:
+                    apply_wcm_update(dynamo, opp.opportunity_id, {"is_biomedical_relevant": {"BOOL": False}})
                 continue
             dense = scoring.score_grant_text(
                 title=opp.title, synopsis=opp.synopsis, opportunity_id=opp.opportunity_id,

@@ -311,6 +311,10 @@ def test_run_ingest_refreshes_a_held_grant_the_judge_rejects(monkeypatch):
     values = client.update_item.call_args_list[0].kwargs["ExpressionAttributeValues"]
     assert values[":due_date"] == {"S": "2099-10-19"}
     assert values[":sponsor"] == {"S": "National Science Foundation"}
+    # The verdict is stored on the held row only, so SPS can keep it behind a checkbox.
+    verdicts = [c.kwargs["Key"]["PK"]["S"] for c in client.update_item.call_args_list
+                if c.kwargs["ExpressionAttributeValues"].get(":is_biomedical_relevant") == {"BOOL": False}]
+    assert verdicts == ["GRANT#grants_gov:1"]
 
 
 def test_refresh_held_keeps_text_and_judgements_but_clears_a_dropped_deadline():

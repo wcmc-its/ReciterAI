@@ -541,6 +541,16 @@ def find_reworded(corpus: list, opp, claimed: set):
                  and norm_tokens(r["sponsor"]) == funder and same_program(r["title"], opp.title)), None)
 
 
+def due_date_kind(prog: dict, due: str) -> dict:
+    """What the deadline ``due`` is, as a DynamoDB attribute; {} when the page did not say.
+    Stored with its date: other jobs move ``due_date`` without knowing the kind, and SPS
+    ignores a kind whose date is no longer the grant's."""
+    kind = prog.get("first_deadline_kind")
+    if not due or kind not in ("letter of intent", "application", "nomination"):
+        return {}
+    return {"due_date_kind": {"M": {"date": {"S": due}, "kind": {"S": kind}}}}
+
+
 def plan_grants(result: dict, corpus: list, today: str) -> list:
     """Confirmed programs -> actions: ('new', opp) / ('replace', opp, held) /
     ('update', opportunity_id, attrs) / ('same', opportunity_id, attrs). A dated program
@@ -578,6 +588,7 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
             url=prog["page"], ingested_at=now_iso())
         opp.source = SOURCE
         opp.offer = prog.get("offer") or ""
+        opp.due_date_kind = due_date_kind(prog, due)
         if rolling:
             opp.status = "continuous"
         opp.source_id = make_source_id(result["funder"], prog["title"])
@@ -590,6 +601,8 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
         if held and not is_stale(held, today, incoming_dated=not rolling):
             # Our own rows take this read's honorific call (a re-read can lift a wrong flag).
             attrs = {"is_honorific": {"BOOL": is_honorific(opp)}} if held["source"] == SOURCE else {}
+            if held["due_date"] == due:
+                attrs.update(due_date_kind(prog, due))
             if held["due_date"] == due or held["source"] == "grants_gov" or not due:
                 actions.append(("same", held["opportunity_id"], attrs))
             elif prog.get("year_inferred") and held["due_date"]:
@@ -598,7 +611,7 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
                             held["title"], held["opportunity_id"], held["due_date"], due, prog["quote"])
                 actions.append(("same", held["opportunity_id"], attrs))
             else:
-                actions.append(("update", held["opportunity_id"], {**attrs, "due_date": {"S": due}}))
+                actions.append(("update", held["opportunity_id"], {**attrs, "due_date": {"S": due}, **due_date_kind(prog, due)}))
                 held["due_date"] = due
             continue
         if is_limited(prog):
@@ -910,6 +923,7 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
                     log.info("judge dropped %s: %s", a[1].title, dropped)
                     continue
                 item["last_confirmed"] = {"S": today}
+                item.update(a[1].due_date_kind)
                 items.append(item)
             put_grants(client, items)
             for a in actions:
