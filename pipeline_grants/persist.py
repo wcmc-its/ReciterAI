@@ -3,6 +3,8 @@ import hashlib
 import json as _json
 import logging
 
+from botocore.exceptions import ClientError
+
 from gates.shrink_guard import shrink_guard_gate
 from pipeline_grants.match_compile import match_attrs
 from pipeline_grants.normalize import canonical_sponsor
@@ -46,6 +48,54 @@ def _eligibility_attr(elig: dict) -> dict:
     return {key: _to_attr(value) for key, value in elig.items()}
 
 
+def source_attrs(opp) -> dict:
+    """What the source itself says about an opportunity: no AI, no scores."""
+    attrs = {
+        "source_url": {"S": opp.source_url},
+        "sponsor": {"S": canonical_sponsor(opp.sponsor)},
+        "title": {"S": opp.title},
+        "synopsis": {"S": opp.synopsis},
+        "status": {"S": opp.status},
+        "due_date": {"S": opp.due_date},
+        "open_date": {"S": opp.open_date},
+        "eligibility_raw": {"S": opp.eligibility_raw},
+        "cfda_list": {"L": [{"S": c} for c in opp.cfda_list]},
+        "ingested_at": {"S": opp.ingested_at},
+    }
+    for field_name, value in (("award_ceiling", opp.award_ceiling),
+                              ("award_floor", opp.award_floor),
+                              ("estimated_funding", opp.estimated_funding),
+                              ("number_of_awards", opp.number_of_awards)):
+        if value is not None:
+            attrs[field_name] = _n(value)
+    if opp.mechanism:
+        attrs["mechanism"] = {"S": opp.mechanism}
+    return attrs
+
+
+def refresh_held(client, opp, table_name: str = TABLE_NAME) -> bool:
+    """Bring a row we already hold up to date with its source. False when we don't hold it.
+
+    Scores, eligibility and the WCM fields stay as they are. A blank from the source
+    replaces a date (a notice can lose its deadline) but never the title, sponsor or text.
+    """
+    attrs = {k: v for k, v in source_attrs(opp).items() if v != {"S": ""} or k in ("due_date", "open_date")}
+    try:
+        client.update_item(
+            TableName=table_name,
+            Key={"PK": {"S": f"GRANT#{opp.opportunity_id}"}, "SK": {"S": "META"}},
+            UpdateExpression="SET " + ", ".join(f"#{k} = :{k}" for k in attrs),
+            ConditionExpression="attribute_exists(PK)",  # never create a partial grant
+            ExpressionAttributeNames={f"#{k}": k for k in attrs},
+            ExpressionAttributeValues={f":{k}": v for k, v in attrs.items()},
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        raise
+    return True
+
+
 def build_grant_item(opp, dense_scores: dict, *, taxonomy_version: str, judge: dict,
                      match_dsl=None, match_query=None) -> dict:
     """Low-level attribute-format DynamoDB item for one opportunity (PK=GRANT#{id}, SK=META).
@@ -67,31 +117,14 @@ def build_grant_item(opp, dense_scores: dict, *, taxonomy_version: str, judge: d
         "SK": {"S": "META"},
         "opportunity_id": {"S": opp.opportunity_id},
         "source": {"S": opp.source},
-        "source_url": {"S": opp.source_url},
-        "sponsor": {"S": canonical_sponsor(opp.sponsor)},
-        "title": {"S": opp.title},
-        "synopsis": {"S": opp.synopsis},
-        "status": {"S": opp.status},
-        "due_date": {"S": opp.due_date},
-        "open_date": {"S": opp.open_date},
-        "eligibility_raw": {"S": opp.eligibility_raw},
-        "cfda_list": {"L": [{"S": c} for c in opp.cfda_list]},
+        **source_attrs(opp),
         "taxonomy_version": {"S": taxonomy_version},
-        "ingested_at": {"S": opp.ingested_at},
         "topic_vector": {"L": topic_vector},
         "primary_topic_id": {"S": ranked[0][0] if ranked else ""},
         "is_research": {"BOOL": bool((judge or {}).get("is_research", False))},
         "is_biomedical_relevant": {"BOOL": bool((judge or {}).get("is_biomedical_relevant", True))},
         "appeal_by_stage": {"M": {k: _n(v) for k, v in appeal.items()}},
     }
-    for field_name, value in (("award_ceiling", opp.award_ceiling),
-                              ("award_floor", opp.award_floor),
-                              ("estimated_funding", opp.estimated_funding),
-                              ("number_of_awards", opp.number_of_awards)):
-        if value is not None:
-            item[field_name] = _n(value)
-    if opp.mechanism:
-        item["mechanism"] = {"S": opp.mechanism}
     item.update(prestige_item_attrs(opp))   # prestige (M) + is_honorific (BOOL)
     item.update(match_attrs(match_dsl, match_query))   # match_dsl / match_query (S JSON) when compiled
     eligibility = (judge or {}).get("eligibility")   # structured eligibility (M) when the judge extracted it (#290)

@@ -12,7 +12,7 @@ from pipeline_grants.denoise import judge_opportunity, regex_gate
 from pipeline_grants.exclusions import load_excluded_ids
 from pipeline_grants.match_compile import compile_match as _compile_match, load_vocab_or_disable
 from pipeline_grants.normalize import normalize_grantsgov
-from pipeline_grants.persist import build_grant_item, publish_opportunities_artifact, put_grants
+from pipeline_grants.persist import build_grant_item, publish_opportunities_artifact, put_grants, refresh_held
 from utils.bedrock_client import BedrockClient
 from utils.dynamodb_helpers import TABLE_NAME, get_dynamo_client
 from utils.event_records import load_thresholds
@@ -90,7 +90,7 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
     corpus_index = load_corpus_key_index(dynamo)
     excluded = load_excluded_ids()
     pending, artifact = [], []
-    kept = failed = persisted = no_synopsis = 0
+    kept = failed = persisted = no_synopsis = refreshed = 0
     for hit in hits:
         # Isolate each opportunity: one transient Bedrock/network failure skips that
         # item, it does not abort the whole run (a 1000-row run hits the occasional
@@ -100,6 +100,9 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
             if opp.opportunity_id in excluded:
                 log.info("excluded %s (held out of matching)", opp.opportunity_id)
                 continue
+            # Before any check below: they decide whether to ADD a grant. One we already hold
+            # must follow its source even when tonight's verdict is no, or it goes stale.
+            refreshed += refresh_held(dynamo, opp)
             duplicate_of = corpus_index.blocking_id(
                 opportunity_id=opp.opportunity_id, source=opp.source,
                 title=opp.title, sponsor=opp.sponsor)
@@ -161,7 +164,8 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
     persisted += put_grants(dynamo, pending)
     manifest = publish_opportunities_artifact(artifact, run_started_at=run_started_at)
     summary = {"fetched": len(hits), "kept": kept, "failed": failed, "persisted": persisted,
-               "no_synopsis": no_synopsis, "closed": closed, "artifact_version": manifest.get("version")}
+               "no_synopsis": no_synopsis, "closed": closed, "refreshed": refreshed,
+               "artifact_version": manifest.get("version")}
     log.info("ingest summary: %s", summary)
     return summary
 

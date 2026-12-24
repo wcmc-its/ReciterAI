@@ -272,3 +272,56 @@ def test_close_ended_runs_on_full_sweeps_only(monkeypatch):
     assert ingest.run(rows=10, keyword="cancer")["closed"] == 0
     assert calls == []
     assert ingest.run(rows=10, keyword="")["closed"] == 7
+
+
+def _client_holding(*held):
+    """A DynamoDB client whose update_item fails its condition for rows not in ``held``."""
+    from botocore.exceptions import ClientError
+
+    def _update(**kw):
+        if kw["Key"]["PK"]["S"] not in held:
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+    client = MagicMock()
+    client.update_item.side_effect = _update
+    return client
+
+
+def test_run_ingest_refreshes_a_held_grant_the_judge_rejects(monkeypatch):
+    # 273 rows kept their June dates until December: the judge said no every night, and the
+    # sweep skipped the row without copying the notice's new deadline.
+    monkeypatch.setattr(ingest.grants_gov, "search_opportunities",
+                        lambda **kw: {"oppHits": [{"id": "1"}, {"id": "2"}]})
+    monkeypatch.setattr(ingest.grants_gov, "fetch_opportunity",
+                        lambda oid: {"id": oid, "opportunityTitle": f"Linguistics {oid}",
+                                     "agencyDetails": {"agencyName": "National Science Foundation"},
+                                     "synopsis": {"synopsisDesc": "language", "agencyName": "Pat Doe\nGrantor",
+                                                  "responseDate": "Oct 19, 2099 12:00:00 AM EDT"}})
+    monkeypatch.setattr(ingest.scoring, "load_taxonomy", lambda: {"taxonomy_version": "taxonomy_v2", "topics": []})
+    monkeypatch.setattr(ingest.scoring, "build_index", lambda tax: ({}, {}))
+    monkeypatch.setattr(ingest, "BedrockClient", lambda *a, **k: object())
+    monkeypatch.setattr(ingest, "judge_opportunity",
+                        lambda opp, bedrock: {"is_research": True, "is_biomedical_relevant": False, "reason": "no"})
+    client = _client_holding("GRANT#grants_gov:1")
+    monkeypatch.setattr(ingest, "get_dynamo_client", lambda region=None: client)
+    monkeypatch.setattr(ingest, "put_grants", lambda client, items, **kw: len(items))
+    monkeypatch.setattr(ingest, "publish_opportunities_artifact", lambda arts, **kw: {})
+
+    summary = ingest.run(rows=10, keyword="", limit=2)
+    assert (summary["refreshed"], summary["kept"], summary["failed"]) == (1, 0, 0)   # "2" is not held: not added
+    values = client.update_item.call_args_list[0].kwargs["ExpressionAttributeValues"]
+    assert values[":due_date"] == {"S": "2099-10-19"}
+    assert values[":sponsor"] == {"S": "National Science Foundation"}
+
+
+def test_refresh_held_keeps_text_and_judgements_but_clears_a_dropped_deadline():
+    from pipeline_grants.models import Opportunity
+    from pipeline_grants.persist import refresh_held
+    client = _client_holding("GRANT#grants_gov:1")
+    opp = ingest.normalize_grantsgov({"data": {"id": "1", "opportunityTitle": "T", "synopsis": {}}})
+    assert isinstance(opp, Opportunity)
+    assert refresh_held(client, opp) is True
+    kw = client.update_item.call_args.kwargs
+    assert kw["ExpressionAttributeValues"][":due_date"] == {"S": ""}
+    touched = set(kw["ExpressionAttributeNames"].values())
+    assert not touched & {"sponsor", "synopsis", "eligibility_raw", "eligibility", "topic_vector",
+                          "is_research", "is_honorific", "wcm_internal_deadline"}
