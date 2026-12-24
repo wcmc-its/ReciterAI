@@ -87,7 +87,7 @@ def test_collect_stops_at_the_fetch_limit_and_stays_on_the_site():
     assert not any("other" in u for _, u, _ in links)
 
 
-def test_refresh_keeps_old_pages_when_none_found_and_skips_blocked(tmp_path, monkeypatch):
+def test_refresh_adds_to_the_old_pages_and_skips_blocked(tmp_path, monkeypatch):
     reg = tmp_path / "registry.json"
     reg.write_text(json.dumps([
         {"funder": "Found", "site": "https://a.example.org", "pages": ["https://a.example.org/old"], "mail_domains": ["a.example.org"]},
@@ -100,9 +100,36 @@ def test_refresh_keeps_old_pages_when_none_found_and_skips_blocked(tmp_path, mon
     monkeypatch.setattr(P, "find_pages", lambda e, **kw: {"funder": e["funder"], "pages": new[e["funder"]], "note": "", "fetched": 1})
     assert P.main(["--sites", str(reg), "--out", str(reg), "--refresh", "--workers", "1"]) == 0
     out = {r["funder"]: r for r in json.loads(reg.read_text())}
-    assert out["Found"]["pages"] == ["https://a.example.org/new"] and out["Found"]["mail_domains"] == ["a.example.org"]
+    assert out["Found"]["pages"] == ["https://a.example.org/old", "https://a.example.org/new"] and out["Found"]["mail_domains"] == ["a.example.org"]
     assert out["Lost"]["pages"] == ["https://b.example.org/old"]
     assert out["Walled"]["pages"] == ["https://c.example.org/old"] and out["Walled"]["blocked"] is True
+
+
+def test_merge_drops_only_pages_that_are_gone_or_repeat_another():
+    site = "https://a.example.org"
+    texts = {"/hand": "one", "/moved": "two", "/now-here": "two", "/new": "three", "/copy": "one"}
+
+    def fetch(url):
+        path = url.removeprefix(site)
+        final = {"/moved": "/now-here"}.get(path, path)
+        return {"url": site + final, "text": texts[path], "links": []} if path in texts else None
+    fetch.errors = {f"{site}/gone": f"fetch_failed: HTTP 404 at {site}/gone",
+                    f"{site}/down": f"fetch_failed: HTTP 503 at {site}/down"}
+    old = [f"{site}/hand", f"{site}/gone", f"{site}/down", f"{site}/moved"]
+    assert P.merge_pages(old, [f"{site}/copy", f"{site}/now-here", f"{site}/new", f"{site}/hand/"], fetch) == [
+        f"{site}/hand", f"{site}/down", f"{site}/moved", f"{site}/new"]
+
+
+def test_merge_keeps_every_old_page_when_the_site_shows_one_notice_everywhere():
+    old = [f"https://a.example.org/{p}" for p in ("one", "two", "three")]
+    down = {"url": "https://a.example.org/maintenance", "text": "Back soon", "links": []}
+    assert P.merge_pages(old, ["https://a.example.org/new"], lambda url: down) == old
+
+
+def test_merge_stops_adding_at_the_limit_but_never_cuts_old_pages():
+    old = [f"https://a.example.org/old{i}" for i in range(P.MAX_KEPT + 2)]
+    assert P.merge_pages(old, ["https://a.example.org/new", old[-1]], lambda url: None) == old
+    assert len(P.merge_pages(old[:-3], [f"https://a.example.org/new{i}" for i in range(5)], lambda url: None)) == P.MAX_KEPT
 
 
 def test_refresh_reports_blocked_funders_that_now_read_but_keeps_the_flag(tmp_path, monkeypatch, caplog):
