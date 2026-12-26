@@ -846,6 +846,16 @@ def test_close_is_only_for_our_own_current_row_with_no_open_round():
     assert _plan([{**shut, "held_by_hand": True}])[0] == []
 
 
+def test_another_funders_grant_with_the_same_title_keeps_its_deadline():
+    read = {**prog("Investigator Initiated Research (IIR)", "open_deadline", "2027-01-22", "q", DELTA["url"]), "confirmed": True}
+    other = dict(title="Investigator Initiated Research (IIR) Grants", sponsor="Another Safety Trust",
+                 source_url="https://trust.example.net/iir")
+    assert _plan([read], due="2027-02-15", **other)[0] == [("new",)]
+    assert _plan([read], due="2027-02-15", **{**other, "source_url": "https://trust.example.net/iir.pdf"})[0] == [("new",)]
+    assert _plan([read], due="2027-01-22", **other)[0] == [("same", "funder_page:delta")]  # a joint award
+    assert _plan([read], due="2027-02-15", **{**other, "source_url": DELTA["url"]})[0] == [("update", "funder_page:delta")]
+
+
 def test_next_round_reopens_a_closed_grant():
     again = {**prog("Delta Award", "open_deadline", "2027-03-09", "q", DELTA["url"]), "confirmed": True}
     result = {"funder": "Example Fund", "drops": [], "programs": [again]}

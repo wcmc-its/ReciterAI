@@ -542,6 +542,16 @@ def find_reworded(corpus: list, opp, claimed: set):
                  and norm_tokens(r["sponsor"]) == funder and same_program(r["title"], opp.title)), None)
 
 
+def not_another_funders(corpus: list, funder: str, page: str, due: str) -> list:
+    """The rows ``find_held`` may match for this funder's program. It matches a title across funders,
+    which is right for a joint award and wrong for "Investigator Initiated Research (IIR)" or "Catalyst
+    Award", where the read would move another funder's deadline. Rows this reader wrote carry the
+    registry's funder name, so another name counts only with the same page or the same deadline."""
+    name = norm_tokens(funder)
+    return [r for r in corpus if r["source"] != SOURCE or norm_tokens(r["sponsor"]) == name
+            or r["due_date"] == due or _page_key(r["source_url"] or "") == _page_key(page)]
+
+
 def due_date_kind(prog: dict, due: str) -> dict:
     """What the deadline ``due`` is, as a DynamoDB attribute; {} when the page did not say.
     Stored with its date: other jobs move ``due_date`` without knowing the kind, and SPS
@@ -560,7 +570,8 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
     A program that reads as closed gives ('close', opportunity_id, attrs) for our own current row."""
     actions = []
     # Rows another program in this read matches by title: never taken for a reworded one.
-    exact = [find_held(corpus, title=p["title"], sponsor=result["funder"], urls=[p.get("page") or ""], today=today,
+    exact = [find_held(not_another_funders(corpus, result["funder"], p.get("page") or "", p.get("first_deadline") or ""),
+                       title=p["title"], sponsor=result["funder"], urls=[p.get("page") or ""], today=today,
                        incoming_dated=p.get("status") != "open_all_year") for p in result["programs"]]
     claimed = {r["opportunity_id"] for r in exact if r}
     # ``find_held`` can match a distinctive title across funders; never close on that alone.
@@ -594,8 +605,8 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
             opp.status = "continuous"
         opp.source_id = make_source_id(result["funder"], prog["title"])
         opp.opportunity_id = make_opportunity_id(SOURCE, opp.source_id)
-        held = find_held(corpus, title=opp.title, sponsor=result["funder"], urls=[opp.source_url],
-                         today=today, incoming_dated=not rolling)
+        held = find_held(not_another_funders(corpus, result["funder"], opp.source_url, due), title=opp.title,
+                         sponsor=result["funder"], urls=[opp.source_url], today=today, incoming_dated=not rolling)
         if not held and (held := find_reworded(corpus, opp, claimed)):
             log.info("'%s' matched the held row '%s' (%s)", opp.title, held["title"], held["opportunity_id"])
         claimed.add(held["opportunity_id"] if held else opp.opportunity_id)
