@@ -11,7 +11,8 @@ For each funder:
    as last time is skipped: no AI call, its status stands, and the grants those pages
    confirmed last time count as confirmed today. It is read anyway, once, when a grant we
    hold comes within ``REREAD_DAYS`` of its deadline, and every ``REREAD_DAYS`` while we
-   hold a closed one, since a page can print the same yearly dates for years.
+   hold a closed one, since a page can print the same yearly dates for years, or while the
+   last read saw an open program that we don't hold and gave no reason (``unsaved``).
 2. One AI read over all its pages with ``STATUS_PROMPT`` (the 2026-12-17 pilot's prompt,
    which treats a program whose letter of intent has passed as closed).
 3. Every program must quote its page word for word; one that doesn't is dropped.
@@ -541,6 +542,16 @@ def find_reworded(corpus: list, opp, claimed: set):
                  and norm_tokens(r["sponsor"]) == funder and same_program(r["title"], opp.title)), None)
 
 
+def not_another_funders(corpus: list, funder: str, page: str, due: str) -> list:
+    """The rows ``find_held`` may match for this funder's program. It matches a title across funders,
+    which is right for a joint award and wrong for "Investigator Initiated Research (IIR)" or "Catalyst
+    Award", where the read would move another funder's deadline. Rows this reader wrote carry the
+    registry's funder name, so another name counts only with the same page or the same deadline."""
+    name = norm_tokens(funder)
+    return [r for r in corpus if r["source"] != SOURCE or norm_tokens(r["sponsor"]) == name
+            or r["due_date"] == due or _page_key(r["source_url"] or "") == _page_key(page)]
+
+
 def due_date_kind(prog: dict, due: str) -> dict:
     """What the deadline ``due`` is, as a DynamoDB attribute; {} when the page did not say.
     Stored with its date: other jobs move ``due_date`` without knowing the kind, and SPS
@@ -559,7 +570,8 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
     A program that reads as closed gives ('close', opportunity_id, attrs) for our own current row."""
     actions = []
     # Rows another program in this read matches by title: never taken for a reworded one.
-    exact = [find_held(corpus, title=p["title"], sponsor=result["funder"], urls=[p.get("page") or ""], today=today,
+    exact = [find_held(not_another_funders(corpus, result["funder"], p.get("page") or "", p.get("first_deadline") or ""),
+                       title=p["title"], sponsor=result["funder"], urls=[p.get("page") or ""], today=today,
                        incoming_dated=p.get("status") != "open_all_year") for p in result["programs"]]
     claimed = {r["opportunity_id"] for r in exact if r}
     # ``find_held`` can match a distinctive title across funders; never close on that alone.
@@ -593,8 +605,8 @@ def plan_grants(result: dict, corpus: list, today: str) -> list:
             opp.status = "continuous"
         opp.source_id = make_source_id(result["funder"], prog["title"])
         opp.opportunity_id = make_opportunity_id(SOURCE, opp.source_id)
-        held = find_held(corpus, title=opp.title, sponsor=result["funder"], urls=[opp.source_url],
-                         today=today, incoming_dated=not rolling)
+        held = find_held(not_another_funders(corpus, result["funder"], opp.source_url, due), title=opp.title,
+                         sponsor=result["funder"], urls=[opp.source_url], today=today, incoming_dated=not rolling)
         if not held and (held := find_reworded(corpus, opp, claimed)):
             log.info("'%s' matched the held row '%s' (%s)", opp.title, held["title"], held["opportunity_id"])
         claimed.add(held["opportunity_id"] if held else opp.opportunity_id)
@@ -832,6 +844,29 @@ def reread_due(rows: list, last_read: str, today: str) -> list:
                                 r["due_date"] >= today and _iso_date(r["due_date"]) and last_read < before(r["due_date"]) <= today)]
 
 
+def load_programs(client, table_name: str = TABLE_NAME) -> dict:
+    """{funder: the programs its last AI read saw}, as ``write_state`` stored them."""
+    out = {}
+    for page in client.get_paginator("query").paginate(
+            TableName=table_name, KeyConditionExpression="PK = :pk",
+            ExpressionAttributeValues={":pk": {"S": STATUS_PK}}):
+        for item in page.get("Items", []):
+            try:
+                out[item["SK"]["S"]] = json.loads(item.get("programs", {}).get("S") or "[]")
+            except ValueError:  # cut at the size cap by write_state
+                log.warning("programs of %s cannot be read", item["SK"]["S"])
+    return out
+
+
+def unsaved(programs: list, rows: list, hold: list, today: str) -> list:
+    """Titles the last read saw open that we neither hold nor left out for a reason: it could not
+    confirm them, or the judge dropped them. Another read, under today's rules, may save them."""
+    held = [r["title"] for r in rows] + list(hold or [])
+    return [p["title"] for p in programs if not p.get("left_out")
+            and (p["status"] == "open_all_year" or p["status"] == "open_deadline" and (p.get("first_deadline") or "") >= today)
+            and not any(same_program(p["title"], h) for h in held)]
+
+
 def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch=None,
         score=None, today: str = None) -> dict:
     """Read every funder in ``registry``. Dry run unless ``apply``."""
@@ -841,6 +876,7 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
     fetch = fetch or Fetcher()
     hashes = load_hashes(client)
     corpus = load_corpus(client)
+    seen = load_programs(client)
     scorer = score
     if apply and scorer is None:
         taxonomy = scoring.load_taxonomy()
@@ -868,7 +904,9 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
             name, on_page = norm_tokens(entry["funder"]), {_page_key(u) for u in new_hashes}
             ours = [r for r in corpus if r["source"] != "grants_gov" and norm_tokens(r["sponsor"]) == name]
             due = reread_due(ours, last_read, today)
-            if not due:
+            month_ago = (date.fromisoformat(today) - timedelta(days=REREAD_DAYS)).isoformat()
+            missing = unsaved(seen.get(entry["funder"], []), ours, entry.get("hold"), today) if last_read <= month_ago else []
+            if not due and not missing:
                 summary["unchanged"] += 1
                 # Only what these pages confirmed at their last read, not every row that links to them.
                 same = [r for r in ours if not is_stale(r, today, incoming_dated=False) and _page_key(r["source_url"]) in on_page
@@ -882,7 +920,8 @@ def run(registry: list, *, apply: bool = False, client=None, bedrock=None, fetch
                     log.warning("FAILED %s: re-confirming: %s", entry["funder"], exc)
                 continue
             summary["reread"] += 1
-            log.info("REREAD %s: unchanged, but due soon or closed: %s", entry["funder"], [(r["title"], r["due_date"]) for r in due])
+            log.info("REREAD %s: unchanged, but due soon or closed: %s, or open and not saved: %s", entry["funder"],
+                     [(r["title"], r["due_date"]) for r in due], missing)
         try:
             result = assess_funder(entry["funder"], pages, bedrock=bedrock, fetch=fetch, today=today)
         except Exception as exc:  # noqa: BLE001 - one funder's failure must not stop the rest

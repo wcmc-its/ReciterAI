@@ -139,7 +139,9 @@ def is_honorific(opp) -> bool:
     t = opp.title or ""
     if _HONORIFIC_RE.search(t) or _RECOGNITION_RE.search(t):
         return True
-    if getattr(opp, "offer", "") in _APPLYABLE_OFFERS:
+    # Grants.gov lists grants to apply for: a "...Award" there is a mechanism name (every CDMRP
+    # program), whatever agency office posts it.
+    if opp.source == "grants_gov" or getattr(opp, "offer", "") in _APPLYABLE_OFFERS:
         return False
     if (
         _AWARD_RE.search(t)

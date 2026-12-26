@@ -432,15 +432,18 @@ def test_fetcher_records_refusals():
 
 
 class FakeDynamo:
-    def __init__(self, hashes=None, read_at="2026-12-10", grants=()):
+    def __init__(self, hashes=None, read_at="2026-12-10", grants=(), programs=None):
         self.hashes, self.read_at, self.grants, self.puts = hashes or {}, read_at, list(grants), []
+        self.programs = programs or {}
 
     def get_paginator(self, op):
-        hashes, read_at, grants = self.hashes, self.read_at, self.grants
+        hashes, read_at, grants, programs = self.hashes, self.read_at, self.grants, self.programs
 
         class P:
             def paginate(self, **kw):
-                if op == "query":
+                if kw.get("ExpressionAttributeValues", {}).get(":pk") == {"S": R.STATUS_PK}:
+                    yield {"Items": [{"SK": {"S": f}, "programs": {"S": json.dumps(p)}} for f, p in programs.items()]}
+                elif op == "query":
                     yield {"Items": [{"SK": {"S": u}, "text_hash": {"S": h}, "read_at": {"S": read_at}} for u, h in hashes.items()]}
                 else:
                     yield {"Items": [{k: {"S": v} for k, v in g.items()} for g in grants]}
@@ -596,6 +599,7 @@ def test_award_ceiling_trusts_one_plain_figure_only():
 
 def test_run_never_reads_a_blocked_funder(monkeypatch):
     monkeypatch.setattr(R, "load_hashes", lambda client: {})
+    monkeypatch.setattr(R, "load_programs", lambda *a, **k: {})
     monkeypatch.setattr(R, "load_corpus", lambda client: [])
     fetched = []
     s = R.run([{"funder": "Walled", "pages": ["https://c.example.org/"], "blocked": True}], apply=False,
@@ -605,6 +609,7 @@ def test_run_never_reads_a_blocked_funder(monkeypatch):
 
 def test_run_never_writes_a_program_held_by_hand(monkeypatch):
     monkeypatch.setattr(R, "load_hashes", lambda client: {})
+    monkeypatch.setattr(R, "load_programs", lambda *a, **k: {})
     monkeypatch.setattr(R, "load_corpus", lambda client: [])
     br = FakeBedrock([
         ("Applications due January 11", {"funder_status": "open_deadline", "programs": [
@@ -637,6 +642,7 @@ def test_run_reads_the_calls_a_page_links(monkeypatch):
                                            "links": [(call, "More information")]},
             call: {"url": call, "text": "Zeta Pilot Grant. Letter of intent due January 27, 2027." + PAD, "links": []}}
     monkeypatch.setattr(R, "load_hashes", lambda c: {})
+    monkeypatch.setattr(R, "load_programs", lambda *a, **k: {})
     monkeypatch.setattr(R, "load_corpus", lambda c: [])
     bedrock = FakeBedrock([agrees("2027-01-27"), ("Zeta Pilot Grant", {"funder_status": "open_deadline", "programs": [
         prog("Zeta Pilot Grant", "open_deadline", "2027-01-27", "Letter of intent due January 27, 2027", call)]})])
@@ -786,6 +792,27 @@ def test_a_grant_near_its_deadline_is_read_again_once_though_its_page_is_unchang
     assert R.reread_due([_grant(due=""), _grant(due="2027-01")], "2026-12-10", TODAY) == []
 
 
+def _seen(status="open_deadline", due="2027-03-09", **kw):
+    return {"title": "Delta Award", "status": status, "first_deadline": due, "left_out": "", **kw}
+
+
+@pytest.mark.parametrize("seen, grants, hold, today, n", [
+    (_seen(), [], [], "2027-01-09", 1),                                          # open, not held, 30 days since the read
+    (_seen("open_all_year", None), [], [], "2027-01-09", 1),
+    (_seen(), [], [], "2027-01-08", 0),                                          # once a month at most
+    (_seen(), [_grant(due="2027-06-01")], [], "2027-01-09", 0),                  # held
+    (_seen(left_out="for students only"), [], [], "2027-01-09", 0),              # left out for a reason
+    (_seen(), [], ["Delta Award"], "2027-01-09", 0),                             # held back by hand
+    (_seen(due="2027-01-05"), [], [], "2027-01-09", 0),                          # passed
+    (_seen("closed"), [], [], "2027-01-09", 0)])
+def test_an_open_program_that_was_not_saved_is_read_again(seen, grants, hold, today, n):
+    client = FakeDynamo({DELTA["url"]: R.text_hash(DELTA["text"])}, grants=grants, programs={"Example Fund": [seen]})
+    read = ("Delta Award", {"funder_status": "unknown", "programs": []})
+    s = R.run([{"funder": "Example Fund", "pages": [DELTA["url"]], "hold": hold}], client=client,
+              bedrock=FakeBedrock([read]), fetch=lambda u: DELTA, today=today)
+    assert (s["reread"], s["unchanged"]) == (n, 1 - n)
+
+
 CLOSED_READ = {"funder_status": "closed", "programs": [
     prog("Delta Award", "closed", "2026-12-01", "Delta Award due March 9, 2027", DELTA["url"])]}
 
@@ -817,6 +844,16 @@ def test_close_is_only_for_our_own_current_row_with_no_open_round():
     assert _plan([shut, {**again, "confirmed": False}])[0] == []
     assert _plan([shut], sponsor="Totally Different Society")[0] == []  # same title, another funder's grant
     assert _plan([{**shut, "held_by_hand": True}])[0] == []
+
+
+def test_another_funders_grant_with_the_same_title_keeps_its_deadline():
+    read = {**prog("Investigator Initiated Research (IIR)", "open_deadline", "2027-01-22", "q", DELTA["url"]), "confirmed": True}
+    other = dict(title="Investigator Initiated Research (IIR) Grants", sponsor="Another Safety Trust",
+                 source_url="https://trust.example.net/iir")
+    assert _plan([read], due="2027-02-15", **other)[0] == [("new",)]
+    assert _plan([read], due="2027-02-15", **{**other, "source_url": "https://trust.example.net/iir.pdf"})[0] == [("new",)]
+    assert _plan([read], due="2027-01-22", **other)[0] == [("same", "funder_page:delta")]  # a joint award
+    assert _plan([read], due="2027-02-15", **{**other, "source_url": DELTA["url"]})[0] == [("update", "funder_page:delta")]
 
 
 def test_next_round_reopens_a_closed_grant():
