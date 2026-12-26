@@ -61,6 +61,15 @@ def test_apply_writes_only_the_two_attrs():
     assert kwargs["Key"]["PK"] == {"S": "GRANT#a"}
 
 
+def test_apply_lifts_flags_but_never_adds_one():
+    page = {**_item("GRANT#p", title="Example Discovery Award", sponsor="Example Fund"), "source": {"S": "funder_page"}}
+    lifted = _item("GRANT#d", title="Breakthrough Award", sponsor="Example Contracting Activity")
+    for item, stored, want in ((page, False, False), (page, True, True), (lifted, True, False)):
+        client = _client_with([{**item, "is_honorific": {"BOOL": stored}}])
+        bf.backfill(client, apply=True)
+        assert client.update_item.call_args[1]["ExpressionAttributeValues"][":h"] == {"BOOL": want}
+
+
 # --- mechanism backfill (#288) -------------------------------------------------
 def test_apply_backfills_mechanism_recovered_from_title():
     # legacy item: no stored mechanism, title carries the activity code -> SET it

@@ -100,6 +100,10 @@ def backfill(client, *, apply: bool = False, limit: int = None, table_name: str 
         seen += 1
         opp = opp_from_item(item)
         attrs = prestige_item_attrs(opp)
+        # ``offer`` is not stored, so a recompute can't see that the funder's page says a "...Award"
+        # pays for research. A flag stored as False stays False: this run lifts flags, never adds them.
+        if item.get("is_honorific", {}).get("BOOL") is False:
+            attrs["is_honorific"] = {"BOOL": False}
         labels[attrs["prestige"]["M"]["label"]["S"]] += 1
         if attrs["is_honorific"]["BOOL"]:
             honorific += 1
