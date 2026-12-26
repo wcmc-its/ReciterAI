@@ -302,3 +302,28 @@ def test_spaces_and_accents_in_a_link_are_encoded_once(monkeypatch):
                         lambda req, timeout: asked.append(req.full_url) or _FakeResponse(LONG_BODY))
     fetch_page_text("https://fund.example.org/Our Grants/médical%20one?q=a b&c=d")
     assert asked == ["https://fund.example.org/Our%20Grants/m%C3%A9dical%20one?q=a%20b&c=d"]
+
+
+def test_sitemap_addresses_come_from_robots_and_files_are_parsed(monkeypatch):
+    from pipeline_grants import safe_fetch as S
+    monkeypatch.setattr(S, "_ROBOTS", {})
+    files = {
+        "https://a.example.org/robots.txt": ("text/plain", "User-agent: *\nDisallow: /private\nSitemap: https://a.example.org/maps.xml\n"),
+        "https://b.example.org/robots.txt": ("text/plain", ""),
+        "https://a.example.org/maps.xml": ("text/xml", "<sitemapindex><sitemap><loc> https://a.example.org/p.xml </loc></sitemap></sitemapindex>"),
+        "https://a.example.org/p.xml": ("application/xml", "<urlset><url><loc><![CDATA[http://a.example.org/grants?a=1&amp;b=2]]></loc></url></urlset>"),
+    }
+
+    def get(url, *, accepted=(), obey_robots=False):
+        if obey_robots and not S.robots_allowed(url):
+            raise FetchRejected("robots_disallowed", url)
+        kind, body = files[url]
+        assert kind in accepted
+        return url, kind, body
+    monkeypatch.setattr(S, "_get", get)
+    assert S.sitemap_locations("https://a.example.org/x") == ["https://a.example.org/maps.xml"]
+    assert S.sitemap_locations("https://b.example.org/") == ["https://b.example.org/sitemap.xml"]
+    assert S.fetch_sitemap("https://a.example.org/maps.xml")[1:] == ("index", ["https://a.example.org/p.xml"])
+    assert S.fetch_sitemap("https://a.example.org/p.xml")[1:] == ("pages", ["https://a.example.org/grants?a=1&b=2"])
+    with pytest.raises(FetchRejected):
+        S.fetch_sitemap("https://a.example.org/private/s.xml")

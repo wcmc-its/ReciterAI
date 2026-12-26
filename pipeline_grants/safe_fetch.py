@@ -224,3 +224,23 @@ def fetch_page(url: str):
             if link.startswith("https://"):
                 links.append((link, strip_html_text(label)))
     return final, text, links
+
+
+_LOC_RE = re.compile(r"<loc>\s*(?:<!\[CDATA\[)?\s*(.*?)\s*(?:\]\]>)?\s*</loc>", re.IGNORECASE | re.DOTALL)
+
+
+def fetch_sitemap(url: str):
+    """One sitemap file, robots.txt obeyed. Returns (final_url, "index" or "pages", [https url])."""
+    final, _, body = _get(url, accepted=("application/xml", "text/xml", "text/plain"), obey_robots=True)
+    kind = "index" if "<sitemapindex" in body[:5000].lower() else "pages"
+    urls = [re.sub(r"^http://", "https://", html.unescape(u), flags=re.I) for u in _LOC_RE.findall(body)]
+    return final, kind, [u for u in urls if u.startswith("https://")]
+
+
+def sitemap_locations(site: str) -> list:
+    """The sitemaps a site names in robots.txt, else the usual address."""
+    robots_allowed(site)  # loads and caches the host's robots.txt
+    parts = urllib.parse.urlsplit(site)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    named = [u for u in (_ROBOTS[origin].site_maps() or []) if u.startswith("https://")]
+    return named or [f"{origin}/sitemap.xml"]

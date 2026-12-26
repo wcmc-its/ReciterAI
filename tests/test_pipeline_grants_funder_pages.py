@@ -59,6 +59,42 @@ def test_program_named_only_on_a_hub_page_is_a_candidate_but_menu_links_are_not(
     assert fetched <= P.MAX_FETCHES
 
 
+def test_one_request_for_proposal_counts_like_many():
+    assert P.link_score(B + "/request_for_proposal/new-idea", "") >= P.SITEMAP_SCORE
+
+
+def test_sitemap_reads_the_index_and_leaves_posts_for_last():
+    maps = {"/sitemap.xml": ("index", ["/post-sitemap.xml", "/page-sitemap.xml"]),
+            "/page-sitemap.xml": ("pages", ["/research-grants/deep"]), "/post-sitemap.xml": ("pages", ["/a-post"])}
+    read = []
+
+    def fetch(url):
+        path = url.removeprefix(B)
+        read.append(path)
+        return {"text": maps[path][0], "links": [B + u for u in maps[path][1]]} if path in maps else None
+    found = P.sitemap_urls(B + "/", fetch, lambda s: [B + "/sitemap.xml", B + "/missing.xml"])
+    assert found == [B + "/research-grants/deep", B + "/a-post"]
+    assert read[-1] == "/post-sitemap.xml"
+
+
+def test_a_page_only_the_sitemap_names_can_be_picked():
+    pages = {**SITE, "/research-grants/deep": []}
+    found = [B + "/research-grants/deep", B + "/news/research-grants", B + "/about-us", "https://other.example.com/research-grants"]
+    ai = Picker("deep", "news", "other", "about-us")
+    r = P.find_pages({"funder": "F", "site": B + "/"}, bedrock=ai, fetch=site(pages), sitemap=lambda s: found)
+    assert r["pages"] == [B + "/research-grants/deep"]
+
+
+def test_a_pick_that_leads_to_a_login_or_error_page_is_not_kept():
+    pages = site(SITE)
+
+    def fetch(url):
+        page = pages(url)
+        return {**page, "url": B + "/my-account/login/"} if url.endswith("/aspire") else page
+    r = P.find_pages({"funder": "F", "site": B + "/"}, bedrock=Picker("aspire", "closed-award"), fetch=fetch)
+    assert r["pages"] == [B + "/closed-award"]
+
+
 def test_find_pages_keeps_only_picks_that_load():
     fetch = site({k: v for k, v in SITE.items() if k != "/closed-award"})
     r = P.find_pages({"funder": "F", "site": "http://www.fund.example.org/"}, bedrock=Picker("ASPIRE", "Closed"), fetch=fetch)

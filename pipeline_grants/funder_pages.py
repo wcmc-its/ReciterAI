@@ -1,7 +1,8 @@
 """Find the pages where a funder lists programs outside researchers can apply to.
 
 Builds the registry file that ``funder_registry`` reads. Rules first: starting at the
-home page, follow the most grant-looking links and collect candidates. Then one AI call
+home page, follow the most grant-looking links and collect candidates, and add the most
+grant-looking pages of the site's own sitemap. Then one AI call
 per funder picks from that numbered list, so it can only choose pages we saw, never
 write a URL. Every pick is fetched (robots.txt obeyed) before it is kept.
 
@@ -30,6 +31,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 from pipeline_grants.funder_registry import Fetcher, read_json, text_hash, write_json
+from pipeline_grants.safe_fetch import fetch_sitemap, sitemap_locations
 from utils.bedrock_client import BedrockClient, SONNET_MODEL
 
 log = logging.getLogger("pipeline_grants.funder_pages")
@@ -38,12 +40,15 @@ MAX_FETCHES = 12   # pages read per funder while collecting links
 MAX_LINKS = 200    # candidates shown to the AI
 MAX_PAGES = 10     # pages the AI may pick per funder
 MAX_KEPT = 20      # a monthly run adds pages only up to this many; the ones a funder has all stay
+MAX_SITEMAPS = 12  # sitemap files read per funder
+MAX_FROM_SITEMAP = 100
+SITEMAP_SCORE = 4  # a sitemap has no link text, so only an address this grant-like counts
 HUB_SCORE = 2      # a page at least this grant-like is trusted to link to programs by name alone
 
 # Matched against the link's path and text, lower-cased, with punctuation as spaces.
 GOOD = [(re.compile(rx), w) for rx, w in (
     (r"\b(funding|grants?|awards?) opportunit|\bopen (calls?|grants?|funding)\b|\b(requests?|calls?) for "
-     r"(proposals|applications)|\brf[apq]s?\b|\b(grants?|awards?|funding|fellowships?) programs?\b", 6),
+     r"(proposals?|applications?)|\brf[apq]s?\b|\b(grants?|awards?|funding|fellowships?) programs?\b", 6),
     (r"\bapply\b|\bfor (researchers|applicants|scientists|investigators)\b|\bgrant ?(making|seekers)\b|"
      r"\bresearch (grants?|funding|awards?|programs?)\b|\bfellowships?\b|\bwhat we fund\b", 4),
     (r"\bgrants?\b|\bfunding\b|\bawards?\b|\bscholars?\b|\bfellows\b", 2),
@@ -51,7 +56,9 @@ GOOD = [(re.compile(rx), w) for rx, w in (
 BAD = re.compile(
     r"\b(donat\w*|donors?|news\w*|press|media|blogs?|events?|webinars?|awarded|awardees?|recipients?|winners?|"
     r"grantees?|past|history|jobs|gala|shop|store|privacy|log ?in|sign in|stor(y|ies)|announc\w*|what is|"
-    r"podcasts?|videos?|annual report|cookies?|volunteer|fundrais\w*)\b|\b20\d\d \d\d\b")
+    r"podcasts?|videos?|error|annual report|cookies?|volunteer|fundrais\w*)\b|\b20\d\d \d\d\b")
+# Parts of a sitemap index that hold posts, people or pictures; read last.
+SIDE_MAP = re.compile(r"post|news|blog|author|tag|categor|image|video|event|staff|people|product", re.I)
 FILE = re.compile(r"\.(pdf|jpe?g|png|gif|docx?|xlsx?|pptx?|zip|ics)$", re.I)
 TRACKING = re.compile(r"^(utm_|intcmp|fbclid|gclid|form$)", re.I)
 
@@ -140,6 +147,37 @@ def collect(site: str, hints: list, fetch) -> tuple:
     return sorted(found.values(), key=lambda x: (-x[0], len(x[1]))), fetched
 
 
+def sitemap_urls(site: str, fetch=None, locations=sitemap_locations) -> list:
+    """Every page address in the site's own sitemap, or [] when it has none we may read."""
+    fetch = fetch or Fetcher(fetch=fetch_sitemap)
+    queue, seen, urls = [(0, u) for u in locations(site)], set(), []
+    while queue and len(seen) < MAX_SITEMAPS:
+        queue.sort(key=lambda x: x[0])  # stable: the index's own order, side maps last
+        _, url = queue.pop(0)
+        if url in seen:
+            continue
+        seen.add(url)
+        page = fetch(url)
+        if page is None:
+            continue
+        if page["text"] == "index":
+            queue += [(1 if SIDE_MAP.search(urllib.parse.urlsplit(u).path) else 0, u) for u in page["links"]]
+        else:
+            urls += page["links"]
+    return urls
+
+
+def add_sitemap(links: list, urls: list, site: str) -> list:
+    """``links`` plus the most grant-like sitemap pages the crawl did not reach, best first."""
+    domain, have, more = site_domain(site), {page_key(u) for _, u, _ in links}, {}
+    for url in map(clean_url, urls):
+        score = link_score(url, "")
+        if site_domain(url) == domain and page_key(url) not in have and (score or 0) >= SITEMAP_SCORE:
+            more[page_key(url)] = (score, url, "")
+    best = sorted(more.values(), key=lambda x: (-x[0], len(x[1])))[:MAX_FROM_SITEMAP]
+    return sorted(links + best, key=lambda x: (-x[0], len(x[1])))
+
+
 def pick(funder: str, links: list, bedrock) -> tuple:
     """The AI's choices as URLs from ``links``, and its reason when there are none."""
     shown = links[:MAX_LINKS]
@@ -153,8 +191,9 @@ def pick(funder: str, links: list, bedrock) -> tuple:
     return urls[:MAX_PAGES], str(reply.get("none_reason") or "")
 
 
-def find_pages(entry: dict, *, bedrock, fetch) -> dict:
-    """One funder -> its registry entry. ``fetch(url)`` returns a page dict or None."""
+def find_pages(entry: dict, *, bedrock, fetch, sitemap=lambda site: []) -> dict:
+    """One funder -> its registry entry. ``fetch(url)`` returns a page dict or None;
+    ``sitemap(url)`` returns the page addresses the site itself lists."""
     funder, out = entry["funder"], {"funder": entry["funder"], "pages": [], "note": "", "fetched": 0}
     site = re.sub(r"^http:", "https:", (entry.get("site") or "").strip())
     if not site.startswith("https://"):
@@ -162,6 +201,8 @@ def find_pages(entry: dict, *, bedrock, fetch) -> dict:
     links, out["fetched"] = collect(site, entry.get("hints") or [], fetch)
     if not out["fetched"]:
         return {**out, "note": f"site not read: {getattr(fetch, 'errors', {}).get(site, 'unknown')}"}
+    home = (fetch(site) or {}).get("url") or site  # a moved site keeps its sitemap at the new address
+    links = add_sitemap(links, sitemap(home), home)
     if not links:
         return {**out, "note": "no grant-like links"}
     try:
@@ -174,7 +215,7 @@ def find_pages(entry: dict, *, bedrock, fetch) -> dict:
     seen, refused = set(), 0
     for url in urls:
         page = fetch(url)
-        if page is None:
+        if page is None or link_score(page["url"], "") is None:  # unread, or led to a login or error page
             refused += 1
             continue
         digest = text_hash(page["text"])
@@ -254,7 +295,7 @@ def main(argv=None) -> int:
             return
         fetch = Fetcher()
         try:
-            r = find_pages(entry, bedrock=bedrock, fetch=fetch)
+            r = find_pages(entry, bedrock=bedrock, fetch=fetch, sitemap=sitemap_urls)
         except Exception as exc:  # noqa: BLE001 - one bad site must not lose the others' results
             log.exception("failed: %s", entry["funder"])
             r = {"funder": entry["funder"], "pages": [], "note": f"error: {str(exc)[:150]}", "fetched": 0}
