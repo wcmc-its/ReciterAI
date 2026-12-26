@@ -5,9 +5,9 @@ from pipeline_grants import prestige
 
 
 def _opp(title="X", mechanism="", award_ceiling=None, estimated_funding=None,
-         sponsor="NIH", program_type="", offer=""):
+         sponsor="NIH", program_type="", offer="", source="funder_page"):
     return Opportunity(
-        opportunity_id="t:1", source="grants_gov", source_id="1", source_url="",
+        opportunity_id="t:1", source=source, source_id="1", source_url="",
         sponsor=sponsor, title=title, synopsis="s", program_type=program_type,
         mechanism=mechanism, award_ceiling=award_ceiling, estimated_funding=estimated_funding, offer=offer)
 
@@ -75,6 +75,14 @@ def test_is_honorific_funder_page_offer_veto():
     assert not h(_opp(title="Gerber Pediatric Research Award", sponsor="Gerber Foundation", offer="research_funding"))
     assert h(_opp(title="Gerber Pediatric Research Award", sponsor="Gerber Foundation", offer="prize"))
     assert h(_opp(title="Example Prize for Research", offer="research_funding"))
+
+
+def test_grants_gov_awards_are_grants():
+    """CDMRP programs come under the contracting office's name, which no sponsor list knew."""
+    h, dhaca = prestige.is_honorific, "Defense Health Agency Contracting Activity - DHACA"
+    assert not h(_opp(title="DoD Breast Cancer, Breakthrough Award Level 3", sponsor=dhaca, source="grants_gov"))
+    assert h(_opp(title="Vannevar Bush Award", sponsor=dhaca, source="spin"))
+    assert h(_opp(title="Example Prize Competition", sponsor=dhaca, source="grants_gov"))
 
 
 def test_is_honorific_sponsor_veto():
