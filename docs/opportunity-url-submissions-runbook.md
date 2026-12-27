@@ -19,8 +19,9 @@ python -m pipeline_grants.ingest_submissions --dry-run   # fetch + extract + ded
 python -m pipeline_grants.ingest_submissions             # the real thing
 ```
 
-No scheduler exists yet (#269) — run it manually alongside the other ingests until
-that lands, then fold it into the daily schedule.
+This runs every night as the second step of `reciterai-grants-daily` (03:00 UTC), after the
+grants.gov sweep; see "Grants ingest launch path" in `infra/README.md`. Run it by hand only to
+process a submission sooner, and not while the nightly task is running.
 
 🔴 **Run from post-#337 `main`.** The per-program `build_grant_item`/`put_grants` re-writes the
 **whole** `GRANT#` item. Post-#337 `main` carries any backfilled structured `eligibility` map
