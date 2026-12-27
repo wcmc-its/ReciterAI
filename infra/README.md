@@ -218,7 +218,7 @@ push suffices.
 
 ### Alerting gap — out-of-band CloudWatch alarm (required)
 
-`pipeline_grants` has **zero alerting**: it never imports
+`pipeline_grants` has **no alerting in its code**: it never imports
 `pipeline_common.alert` / `pipeline_enrichment.alerting` (the repo's Teams-card
 paths), and the `;` chaining means a grants.gov failure doesn't even fail the
 task. Until a code-level Teams path is added, a failed or shrink-guard-blocked
@@ -249,9 +249,12 @@ aws cloudwatch put-metric-alarm \
 one daily tick. Note the alarm does **not** catch a run that never launched
 (rule disabled, RunTask permission failure) — `deploy_cron.sh` will happily
 bind a target that can't launch and exit 0 (the taxonomy-drift lesson), so the
-first-tick eyeball in step 6 is the guard for that class. **#269 stays open
-until this filter + alarm (or a code-level Teams alert in `pipeline_grants`)
-is live.**
+first-tick eyeball in step 6 is the guard for that class.
+
+**The alarm is live** (checked 2026-12-27), with small differences from the commands above:
+filter `reciterai-grants-error-lines`, metric `GrantsIngestErrorLines`, period 300. It watches
+the whole log group, so it also covers `reciterai-funder-registry-weekly` and
+`reciterai-funder-pages-monthly`. A run that never starts still raises nothing for any of the three.
 
 ## Cores daily run launch path
 
