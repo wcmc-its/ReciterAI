@@ -74,7 +74,7 @@ def test_build_opportunity_coerces_amounts_and_dates():
     assert opp.estimated_funding == 50000
     assert opp.award_ceiling is None
     assert opp.due_date == ""            # non-ISO date degrades to unknown, not garbage
-    assert opp.sponsor == "www.skincancer.org"  # sponsor falls back to the page host
+    assert opp.sponsor == ""             # blank, never the web address
     assert opp.source == "manual_url"
     assert opp.opportunity_id.startswith("manual_url:x-award-")
 
@@ -177,6 +177,10 @@ def test_drain_skips_submission_suppressed_after_listing(monkeypatch):
         {"sk": "sk-live", "url": "https://b.org", "note": "", "submitted_by": ""},
     ])
     monkeypatch.setattr(mod, "load_corpus", lambda client: [])
+
+    def no_list():
+        raise OSError("funder list not readable")  # it only names sponsors: the drain goes on
+    monkeypatch.setattr(mod, "funder_names", no_list)
     statuses = {"sk-suppressed": "suppressed", "sk-live": "pending"}
     monkeypatch.setattr(mod, "get_submission_status", lambda client, sk: statuses[sk])
 
@@ -499,3 +503,21 @@ def test_a_closed_row_does_not_block_a_page_that_is_open_now(monkeypatch):
     d, page = {"title": "x", "page_first": True}, [{"title": "Widget Scholars", "synopsis": "s", "due_date": "2027-03-05"}]
     for status, want in (("open", "rejected"), ("closed", "processed")):
         assert _run(monkeypatch, d, [_held(title="Widget Scholars", status=status)], page=page)["status"] == want
+
+
+def test_a_missing_sponsor_comes_from_the_funder_list_and_is_never_a_web_address(tmp_path, caplog):
+    import json
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps([
+        {"funder": "Skin Cancer Foundation", "site": "https://www.skincancer.org", "pages": []},
+        {"funder": "A Society", "site": "https://shared.org", "pages": []},
+        {"funder": "Its Foundation", "site": "https://shared.org", "pages": []}]))
+    names = mod.funder_names(str(path))
+
+    def sponsor(url, said=""):
+        return mod.build_opportunity({"title": "X Award", "sponsor": said}, url=url, ingested_at="", funder_of=names).sponsor
+    assert sponsor(URL) == "Skin Cancer Foundation"
+    assert sponsor(URL, "Named On The Page") == "Named On The Page"
+    assert not caplog.records
+    assert sponsor("https://shared.org/x") == sponsor("https://unknown.org/x") == ""
+    assert sum("NO SPONSOR" in r.message for r in caplog.records) == 2

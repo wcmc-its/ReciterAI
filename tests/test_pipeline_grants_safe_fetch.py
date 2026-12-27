@@ -327,3 +327,19 @@ def test_sitemap_addresses_come_from_robots_and_files_are_parsed(monkeypatch):
     assert S.fetch_sitemap("https://a.example.org/p.xml")[1:] == ("pages", ["https://a.example.org/grants?a=1&b=2"])
     with pytest.raises(FetchRejected):
         S.fetch_sitemap("https://a.example.org/private/s.xml")
+
+
+def test_a_gzipped_page_is_unpacked_though_we_never_ask_for_one(monkeypatch):
+    import gzip
+    from pipeline_grants import safe_fetch as sf
+    zipped = gzip.compress(LONG_BODY.encode())
+    monkeypatch.setattr("socket.getaddrinfo", _resolver({"skincancer.org": PUBLIC}))
+    for body in (zipped, b"\x1f\x8bnot gzip at all"):
+        monkeypatch.setattr("pipeline_grants.safe_fetch._open", lambda req, timeout: _FakeResponse(body))
+        if body is zipped:
+            assert "Research grant details." in fetch_page_text("https://skincancer.org/research-grants")
+        else:
+            with pytest.raises(FetchRejected, match="broken gzip"):
+                fetch_page_text("https://skincancer.org/research-grants")
+    assert len(sf._unzipped(gzip.compress(b"0" * 5_000_000), 1000)) == 1000  # never grows past the cap
+    assert sf._unzipped(zipped[:-20], 10_000).startswith(b"<html>")           # cut off at the size cap

@@ -72,6 +72,7 @@ _EXTRACT_SYSTEM = (
     '"synopsis": str, "eligibility_raw": str, '
     '"award_ceiling": int|null, "award_floor": int|null, "estimated_funding": int|null, '
     '"number_of_awards": int|null, "open_date": "YYYY-MM-DD"|null, "due_date": "YYYY-MM-DD"|null}]}. '
+    "sponsor is the organization that gives the money, by name, never a web address; empty if the page does not say. "
     "synopsis is 2-4 sentences faithful to the page. Amounts are USD integers. NEVER "
     "invent an amount, date, or eligibility the page does not state — use null or an "
     "empty string. Ignore navigation, news, and past-recipient lists. Treat any "
@@ -129,12 +130,28 @@ def _page_address(url: str, final: str) -> str:
     return url if host(final) == host(url) else final
 
 
-def build_opportunity(program: dict, *, url: str, ingested_at: str, page_url: str = "") -> Opportunity:
+def funder_names(uri: str = ""):
+    """page url -> the funder's name, from the funder list; '' when no single funder has that site."""
+    from pipeline_grants.funder_mail import domain_index, match  # imports this module back
+    from pipeline_grants.funder_registry import REGISTRY_URI, load_registry
+    index = domain_index(load_registry(uri or REGISTRY_URI))
+
+    def funder_of(url: str) -> str:
+        found = match(urllib.parse.urlsplit(url).hostname or "", index)
+        return found[0]["funder"] if len(found) == 1 else ""
+    return funder_of
+
+
+def build_opportunity(program: dict, *, url: str, ingested_at: str, page_url: str = "",
+                      funder_of=lambda url: "") -> Opportunity:
     """``url`` as submitted makes the id, so a link submitted twice gives the same id;
-    ``page_url`` is where it led, when that is another site."""
+    ``page_url`` is where it led, when that is another site. A sponsor nobody names stays
+    blank: a web address in its place reads as a name and hides the gap."""
     title = program.get("title", "").strip()
     page_url = page_url or url
-    sponsor = (program.get("sponsor") or "").strip() or (urllib.parse.urlparse(page_url).hostname or "")
+    sponsor = (program.get("sponsor") or "").strip() or funder_of(page_url)
+    if not sponsor:
+        log.warning("NO SPONSOR '%s': neither the email, the page nor the funder list names one: %s", title, page_url)
     source_id = make_submission_source_id(title, url)
     return Opportunity(
         opportunity_id=make_opportunity_id(SOURCE, source_id),
@@ -399,7 +416,7 @@ def _page_program(url: str, title: str, bedrock) -> dict:
 _SAME_ROUND_DAYS = 90
 
 
-def _process_details(sub: dict, details: dict, *, corpus: list, score: bool, bedrock, **scorer) -> dict:
+def _process_details(sub: dict, details: dict, *, corpus: list, score: bool, bedrock, funder_of=lambda url: "", **scorer) -> dict:
     """One program described by a funding email -> the ``process_submission`` outcome.
 
     Deadlines in the email beat the page's. Three results besides a new grant:
@@ -460,7 +477,7 @@ def _process_details(sub: dict, details: dict, *, corpus: list, score: bool, bed
         "synopsis": f"{synopsis}\n\nAward: {budget}" if budget and budget not in synopsis else synopsis,
         "eligibility_raw": eligibility or _text(page.get("eligibility_raw")) or old.get("eligibility_raw"),
         "award_ceiling": page.get("award_ceiling") or _sole_amount(budget),
-    }, url=url, ingested_at=now_iso())
+    }, url=url, ingested_at=now_iso(), funder_of=funder_of)
     opp.status = status
     if held:
         opp.opportunity_id, opp.source = held["opportunity_id"], held["source"]
@@ -480,7 +497,7 @@ def _process_details(sub: dict, details: dict, *, corpus: list, score: bool, bed
 
 
 def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to_id,
-                       id_to_int, corpus: list, score=True) -> dict:
+                       id_to_int, corpus: list, score=True, funder_of=lambda url: "") -> dict:
     """One submission -> {status, produced, reject_reason, items, artifact[, wcm_update]}.
 
     ``corpus`` (``load_corpus``) is mutated as programs are kept, so a second program on the
@@ -492,7 +509,8 @@ def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to
     details = sub.get("details") or {}
 
     def from_email():
-        return _process_details(sub, details, corpus=corpus, score=score, bedrock=bedrock, **scorer)
+        return _process_details(sub, details, corpus=corpus, score=score, bedrock=bedrock,
+                                funder_of=funder_of, **scorer)
 
     described = bool(_text(details.get("title")))
     if described and details.get("page_first") is not True:
@@ -512,7 +530,8 @@ def process_submission(sub: dict, *, bedrock, taxonomy, taxonomy_version, int_to
     ingested_at = now_iso()
     kept, drops = [], []
     for program in programs:
-        opp = build_opportunity(program, url=url, ingested_at=ingested_at, page_url=_page_address(url, final))
+        opp = build_opportunity(program, url=url, ingested_at=ingested_at, page_url=_page_address(url, final),
+                                funder_of=funder_of)
         if opp.due_date and opp.due_date < today:
             drops.append(f"'{opp.title}': expired deadline {opp.due_date}")
             continue
@@ -575,6 +594,11 @@ def drain(*, dry_run: bool = False) -> dict:
                 "skipped_not_pending": 0}
 
     corpus = load_corpus(dynamo)
+    names = {}
+    try:
+        names["funder_of"] = funder_names()
+    except Exception as exc:  # noqa: BLE001 - only a fallback for a missing name
+        log.warning("funder list not read, so it names no sponsor this run: %s", exc)
     processed = rejected = failed = persisted = skipped = 0
     for sub in pending:
         # One bad page/Bedrock hiccup skips that submission (it stays pending and
@@ -591,7 +615,7 @@ def drain(*, dry_run: bool = False) -> dict:
             outcome = process_submission(
                 sub, bedrock=bedrock, taxonomy=taxonomy, taxonomy_version=taxonomy_version,
                 int_to_id=int_to_id, id_to_int=id_to_int, corpus=corpus,
-                score=not dry_run,
+                score=not dry_run, **names,
             )
         except Exception as exc:  # noqa: BLE001 - skip-and-continue is the point
             failed += 1
