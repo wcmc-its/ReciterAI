@@ -665,6 +665,8 @@ HELD = [corpus_record(opportunity_id="funder_page:x", source="funder_page", titl
     ({"open": "no"}, "2027-03-09", "second read says open: no", False),
     ({"first_deadline": "2027-02-01"}, "2027-03-09", "second read has 2027-02-01, first read 2027-03-09", False),
     ({"all_year": False}, "", "second read does not say it is open all year", False),
+    ({"own_circle_only": True, "who_quote": "Our affiliates may apply."}, "2027-03-09",
+     "only for the funder's own affiliates or people it invites", True),
 ])
 def test_disagreement_between_the_two_reads(change, due, reason, settled):
     assert R.disagreement({**agrees("2027-03-09")[1], **change}, due, HELD) == (reason, settled)
@@ -730,6 +732,16 @@ def test_a_moved_date_needs_the_second_read_too():
     for date_read, n in (("2027-04-01", 1), ("2027-03-09", 0)):
         kept, _ = R.check_actions(result, actions, corpus, [page], bedrock=FakeBedrock([agrees(date_read)]), fetch=lambda u: page, today=TODAY)
         assert len(kept) == n
+
+
+def test_a_next_rounds_date_is_not_moved_back_to_a_later_step_of_the_missed_round():
+    page = {"url": "https://fund.example.org/delta/", "text": "Delta Award", "links": []}
+    for next_round, n in (("2027-06-15", 0), (None, 1), ("2027-09-01", 1)):
+        result, corpus = {**_result("2027-01-10"), "drops": []}, [_held("2027-06-15")]
+        actions = R.plan_grants(result, corpus, TODAY)
+        kept, settled = R.check_actions(result, actions, corpus, [page], fetch=lambda u: page, today=TODAY,
+                                        bedrock=FakeBedrock([agrees("2027-01-10", next_round=next_round)]))
+        assert (len(kept), settled) == (n, bool(n)), next_round
 
 
 def test_held_nearby_finds_the_funder_under_another_name_on_the_same_site():
@@ -824,6 +836,14 @@ def test_a_grant_whose_first_step_has_passed_is_closed_only_if_both_reads_agree(
               bedrock=FakeBedrock([agrees(None, open=second), ("Delta Award", CLOSED_READ)]), fetch=lambda u: DELTA)
     assert s["close"] == closed
     assert _updates(client.puts) == ([("GRANT#funder_page:delta", {"status": "closed", "last_confirmed": TODAY})] if closed else [])
+
+
+@pytest.mark.parametrize("next_round, closed", [("2027-06-15", False), ("2026-06-15", True), ("June 15", True)])
+def test_a_grant_with_a_later_round_on_the_page_is_not_closed(next_round, closed):
+    client = FakeDynamo(grants=[_grant()])
+    s = R.run([{"funder": "Example Fund", "pages": [DELTA["url"]]}], apply=True, client=client, score={}, today=TODAY,
+              bedrock=FakeBedrock([agrees(None, open="no", next_round=next_round), ("Delta Award", CLOSED_READ)]), fetch=lambda u: DELTA)
+    assert s["close"] == closed and bool(_updates(client.puts)) == closed
 
 
 def _plan(programs, **held):

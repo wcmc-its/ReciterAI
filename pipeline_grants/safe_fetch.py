@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import urllib.robotparser
+import zlib
 
 from pypdf import PdfReader
 
@@ -88,6 +89,17 @@ def strip_html_text(body: str) -> str:
     return _WS_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", no_blocks))).strip()
 
 
+def _unzipped(raw: bytes, cap: int) -> bytes:
+    """Some servers gzip the body though we never ask for it (russellsage.org). ``cap`` bounds
+    what it may grow to; a body cut off at the size cap still gives its first part."""
+    if raw[:2] != b"\x1f\x8b":
+        return raw
+    try:
+        return zlib.decompressobj(zlib.MAX_WBITS | 16).decompress(raw, cap)
+    except zlib.error as exc:
+        raise FetchRejected("fetch_failed", f"broken gzip body: {exc}") from exc
+
+
 def pdf_text(raw: bytes) -> str:
     """The text of a PDF. A scan has none, so its caller sees ``content_too_thin``."""
     try:
@@ -120,11 +132,11 @@ def _get(url: str, *, accepted=_ACCEPTED_TYPES, obey_robots: bool = False):
                 if content_type not in accepted:
                     raise FetchRejected("content_type_unsupported", f"{content_type} at {current}")
                 if content_type == _PDF:
-                    raw = response.read(MAX_PDF_BYTES + 1)
+                    raw = _unzipped(response.read(MAX_PDF_BYTES + 1), MAX_PDF_BYTES + 1)
                     if len(raw) > MAX_PDF_BYTES:
                         raise FetchRejected("pdf_too_large", current)
                     return current, content_type, pdf_text(raw)
-                raw = response.read(MAX_BYTES)  # cap; a longer page is truncated
+                raw = _unzipped(response.read(MAX_BYTES), MAX_BYTES)  # cap; a longer page is truncated
                 charset = response.headers.get_content_charset() or "utf-8"
         except FetchRejected:
             raise
