@@ -11,10 +11,12 @@ from pipeline_grants import grants_gov, scoring
 from pipeline_grants.dedupe import is_dead, load_corpus_key_index, scan_grants
 from pipeline_grants.denoise import judge_opportunity, regex_gate
 from pipeline_grants.exclusions import load_excluded_ids
-from pipeline_grants.ingest_submissions import apply_wcm_update
+from pipeline_grants.ingest_submissions import apply_wcm_update, page_program
 from pipeline_grants.match_compile import compile_match as _compile_match, load_vocab_or_disable
 from pipeline_grants.normalize import normalize_grantsgov
-from pipeline_grants.persist import build_grant_item, publish_opportunities_artifact, put_grants, refresh_held
+from pipeline_grants.persist import (build_grant_item, held_synopsis, publish_opportunities_artifact, put_grants,
+                                     refresh_held)
+from pipeline_grants.safe_fetch import fetch_page
 from utils.bedrock_client import BedrockClient
 from utils.dynamodb_helpers import TABLE_NAME, get_dynamo_client
 from utils.event_records import load_thresholds
@@ -31,6 +33,37 @@ _PRIMARY_TOPIC_FLOOR = load_thresholds()["score_floor"]
 # A notice that is off the open list and has no record is withdrawn, but one empty reply is not
 # proof. ``ingested_at`` is renewed every night the notice is listed, so it says when we last saw it.
 _WITHDRAWN_AFTER_DAYS = 7
+
+
+# A description shorter than this ("Not available", "This is a reissue of ...") says too little to
+# match a grant to topics. On 2026-12-28, 5 of 1,007 live federal grants and 31 of 727 dropped were under it.
+_THIN_SYNOPSIS_CHARS = 150
+
+
+def fuller_synopsis(client, opp, bedrock) -> str:
+    """A longer description for a listing that has almost none, or "" (the reason is logged).
+
+    The one we already hold wins, so a grant's text and topics don't shift with every nightly
+    rewrite and one failed read can't undo a good one. Otherwise the full notice it links to.
+    ponytail: a held description is never read again; clear ``synopsis`` on the row to redo it.
+    """
+    held = held_synopsis(client, opp.opportunity_id)
+    if len(held) >= _THIN_SYNOPSIS_CHARS:
+        return held
+    if not opp.notice_url:
+        log.info("thin-synopsis %s: %r, no link to a notice", opp.opportunity_id, opp.synopsis)
+        return ""
+    try:
+        page = page_program(opp.notice_url, opp.title, bedrock, fetch=lambda url: fetch_page(url)[1])
+        text = (page.get("synopsis") or "").strip()
+    except Exception as exc:  # noqa: BLE001 - the listing's own text is still there to use
+        log.warning("thin-synopsis %s: %s failed: %s", opp.opportunity_id, opp.notice_url, exc)
+        return ""
+    if len(text) <= len(opp.synopsis):
+        log.warning("thin-synopsis %s: %r, nothing better at %s", opp.opportunity_id, opp.synopsis, opp.notice_url)
+        return ""
+    log.info("notice-read %s: description from %s", opp.opportunity_id, opp.notice_url)
+    return text
 
 
 def close_ended(client, listed_ids: set) -> int:
@@ -100,7 +133,7 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
     corpus_index = load_corpus_key_index(dynamo)
     excluded = load_excluded_ids()
     pending, artifact = [], []
-    kept = failed = persisted = no_synopsis = refreshed = 0
+    kept = failed = persisted = no_synopsis = refreshed = thin = still_thin = 0
     for hit in hits:
         # Isolate each opportunity: one transient Bedrock/network failure skips that
         # item, it does not abort the whole run (a 1000-row run hits the occasional
@@ -110,6 +143,11 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
             if opp.opportunity_id in excluded:
                 log.info("excluded %s (held out of matching)", opp.opportunity_id)
                 continue
+            # Before refresh_held, which writes the description.
+            if len(opp.synopsis) < _THIN_SYNOPSIS_CHARS:
+                thin += 1
+                opp.synopsis = fuller_synopsis(dynamo, opp, bedrock) or opp.synopsis
+                still_thin += len(opp.synopsis) < _THIN_SYNOPSIS_CHARS
             # Before any check below: they decide whether to ADD a grant. One we already hold
             # must follow its source even when tonight's verdict is no, or it goes stale.
             held = refresh_held(dynamo, opp)
@@ -128,7 +166,7 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
             # content" and json.loads dies at char 0, so three Bedrock calls buy a failure
             # indistinguishable from a network blip. Counted, not silent — a rise here means a
             # source changed shape again, the way forecasts did in #269.
-            # ponytail: strictly empty, no char floor. A thin-but-real body still gets screened
+            # ponytail: strictly empty, no char floor. A thin body with no better text still gets screened
             # and the existing topic-score floor drops it if it says nothing.
             if not opp.synopsis.strip():
                 no_synopsis += 1
@@ -181,8 +219,8 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
     persisted += put_grants(dynamo, pending)
     manifest = publish_opportunities_artifact(artifact, run_started_at=run_started_at)
     summary = {"fetched": len(hits), "kept": kept, "failed": failed, "persisted": persisted,
-               "no_synopsis": no_synopsis, "closed": closed, "refreshed": refreshed,
-               "artifact_version": manifest.get("version")}
+               "no_synopsis": no_synopsis, "thin": thin, "still_thin": still_thin,
+               "closed": closed, "refreshed": refreshed, "artifact_version": manifest.get("version")}
     log.info("ingest summary: %s", summary)
     return summary
 

@@ -30,3 +30,4 @@ class Opportunity:
     due_date_kind: dict = field(default_factory=dict)  # DynamoDB attribute, from funder_registry.due_date_kind
     cfda_list: list = field(default_factory=list)
     ingested_at: str = ""
+    notice_url: str = ""  # the full notice a Grants.gov listing links to; never saved

@@ -398,12 +398,13 @@ def wcm_attrs(details: dict) -> dict:
     }
 
 
-def _page_program(url: str, title: str, bedrock) -> dict:
-    """What the funder's page says about this one program; {} if unreadable or not clear which."""
+def page_program(url: str, title: str, bedrock, *, fetch=None) -> dict:
+    """What the funder's page says about this one program; {} if unreadable or not clear which.
+    ``fetch`` (url -> text) defaults to ``fetch_page_text``."""
     try:
-        programs = extract_programs(fetch_page_text(url), url, bedrock)
+        programs = extract_programs((fetch or fetch_page_text)(url), url, bedrock)
     except FetchRejected as exc:
-        log.info("page not read, using the email alone (%s): %s", url, exc)
+        log.info("page not read, using what we have (%s): %s", url, exc)
         return {}
     wanted = match_tokens(title)
     same = [p for p in programs if match_tokens(p["title"]) - _FILLER == wanted - _FILLER]
@@ -463,7 +464,7 @@ def _process_details(sub: dict, details: dict, *, corpus: list, score: bool, bed
     description, eligibility, budget = (_text(details.get(k)) for k in ("description", "eligibility", "budget"))
     page = {}
     if not (description and eligibility and budget and (internal or due)):
-        page = _page_program(url, title, bedrock)
+        page = page_program(url, title, bedrock)
     if not due:
         page_due = _iso_date(page.get("due_date"))
         if page_due and not internal and page_due < today:
