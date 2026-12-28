@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import pipeline_grants.ingest as ingest
+from pipeline_grants.safe_fetch import FetchRejected
 
 
 def test_run_ingest_filters_and_persists(monkeypatch):
@@ -361,3 +362,86 @@ def test_refresh_held_keeps_text_and_judgements_but_clears_a_dropped_deadline():
     touched = set(kw["ExpressionAttributeNames"].values())
     assert not touched & {"sponsor", "synopsis", "eligibility_raw", "eligibility", "topic_vector",
                           "is_research", "is_honorific", "wcm_internal_deadline"}
+
+
+_LONG = "Supports research on interventions to improve health in Native populations. " * 3
+
+
+def _thin_run(monkeypatch, *, desc="<p>Not available</p>", link="http://grants.nih.gov/x.html", held="",
+              programs=None, fetch=None):
+    """One listing with a near-empty description. Returns (summary, scored texts, saved items, pages read)."""
+    title = "Native American Health Research"
+    monkeypatch.setattr(ingest.grants_gov, "search_opportunities", lambda **kw: {"oppHits": [{"id": "1"}]})
+    monkeypatch.setattr(ingest.grants_gov, "fetch_opportunity", lambda oid: {
+        "id": oid, "opportunityTitle": title,
+        "synopsis": {"synopsisDesc": desc, "fundingDescLinkUrl": link, "responseDate": "Oct 19, 2099 12:00:00 AM EDT"}})
+    monkeypatch.setattr(ingest.scoring, "load_taxonomy", lambda: {"taxonomy_version": "taxonomy_v2", "topics": []})
+    monkeypatch.setattr(ingest.scoring, "build_index", lambda tax: ({}, {}))
+    monkeypatch.setattr(ingest, "judge_opportunity",
+                        lambda opp, bedrock: {"is_research": True, "reason": "", "appeal_by_stage": {}})
+    monkeypatch.setattr(ingest, "publish_opportunities_artifact", lambda arts, **kw: {"count": len(arts)})
+    scored, saved, read = [], [], []
+    monkeypatch.setattr(ingest.scoring, "score_grant_text",
+                        lambda **kw: (scored.append(kw["synopsis"]), {"t": {"score": 0.9, "rationale": "r"}})[1])
+    monkeypatch.setattr(ingest, "put_grants", lambda client, items, **kw: (saved.extend(items), len(items))[1])
+
+    def _fetch(url):
+        read.append(url)
+        if fetch:
+            return fetch(url)
+        return url, "page text", []
+    monkeypatch.setattr(ingest, "fetch_page", _fetch)
+    client, bedrock = MagicMock(), MagicMock()
+    client.get_item.return_value = {"Item": {"synopsis": {"S": held}}} if held else {}
+    bedrock.call_json.return_value = {
+        "programs": [{"title": title, "synopsis": _LONG}] if programs is None else programs}
+    monkeypatch.setattr(ingest, "get_dynamo_client", lambda region=None: client)
+    monkeypatch.setattr(ingest, "BedrockClient", lambda *a, **k: bedrock)
+    summary = ingest.run(rows=10, keyword="")
+    refreshed = [c.kwargs["ExpressionAttributeValues"][":synopsis"]["S"] for c in client.update_item.call_args_list
+                 if ":synopsis" in c.kwargs["ExpressionAttributeValues"]]
+    return summary, scored, saved, read, refreshed
+
+
+def test_thin_description_is_replaced_from_the_notice_it_links_to(monkeypatch):
+    # grants_gov:358375 (an NIH R01) was skipped every night: its description is "Not available".
+    summary, scored, saved, read, refreshed = _thin_run(monkeypatch)
+    assert read == ["https://grants.nih.gov/x.html"]          # http:// link, asked for over https
+    assert scored == [_LONG.strip()] == refreshed
+    assert saved[0]["synopsis"]["S"] == _LONG.strip()
+    assert "notice_url" not in saved[0]
+    assert (summary["thin"], summary["still_thin"], summary["kept"]) == (1, 0, 1)
+
+
+def test_thin_description_keeps_the_longer_one_we_hold(monkeypatch):
+    # No nightly rewrite, and nothing is read again.
+    summary, scored, _, read, refreshed = _thin_run(monkeypatch, held=_LONG)
+    assert read == [] and scored == [_LONG] == refreshed
+    assert (summary["thin"], summary["still_thin"]) == (1, 0)
+
+
+def _rejected(url):
+    raise FetchRejected("robots_disallowed", url)
+
+
+def _crashed(url):
+    raise ValueError("boom")
+
+
+@pytest.mark.parametrize("kw, pages", [
+    ({"fetch": _rejected}, 1), ({"fetch": _crashed}, 1), ({"programs": []}, 1),
+    ({"programs": [{"title": "Fisheries Conservation", "synopsis": _LONG}]}, 1),   # the link leads to another program
+    ({"programs": [{"title": "Native American Health Research", "synopsis": None}]}, 1),
+    ({"link": "https://"}, 0), ({"link": None}, 0),
+])
+def test_thin_description_stays_and_the_reason_is_logged(monkeypatch, caplog, kw, pages):
+    caplog.set_level("INFO")
+    summary, scored, _, read, _ = _thin_run(monkeypatch, **kw)
+    assert len(read) == pages and scored == ["Not available"]
+    assert (summary["thin"], summary["still_thin"], summary["failed"]) == (1, 1, 0)
+    assert "thin-synopsis grants_gov:1" in caplog.text
+
+
+def test_normal_description_reads_no_page(monkeypatch):
+    summary, scored, _, read, _ = _thin_run(monkeypatch, desc=_LONG)
+    assert read == [] and scored == [_LONG.strip()] and summary["thin"] == 0

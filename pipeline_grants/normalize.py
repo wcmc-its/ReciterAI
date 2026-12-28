@@ -47,6 +47,12 @@ def _eligibility_text(syn: dict) -> str:
     return " | ".join(parts)
 
 
+def _notice_url(syn: dict) -> str:
+    """The listing's link to its full notice, or "". Some listings hold a bare "https://"."""
+    url = re.sub(r"^http://", "https://", (syn.get("fundingDescLinkUrl") or "").strip(), flags=re.I)
+    return url if re.match(r"https://[^/\s]+\.", url, re.I) else ""
+
+
 def _activity_code(opp_number: str) -> str:
     m = _ACTIVITY_RE.search(opp_number or "")
     return m.group(1) if m else ""
@@ -134,4 +140,5 @@ def normalize_grantsgov(detail_resp: dict) -> Opportunity:
         eligibility_raw=_eligibility_text(syn),
         cfda_list=cfdas,
         ingested_at=now_iso(),
+        notice_url=_notice_url(syn),
     )

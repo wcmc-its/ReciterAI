@@ -73,6 +73,13 @@ def source_attrs(opp) -> dict:
     return attrs
 
 
+def held_synopsis(client, opportunity_id: str, table_name: str = TABLE_NAME) -> str:
+    """The description we already hold for this opportunity, or ""."""
+    row = client.get_item(TableName=table_name, ProjectionExpression="synopsis",
+                          Key={"PK": {"S": f"GRANT#{opportunity_id}"}, "SK": {"S": "META"}})
+    return row.get("Item", {}).get("synopsis", {}).get("S", "")
+
+
 def refresh_held(client, opp, table_name: str = TABLE_NAME) -> bool:
     """Bring a row we already hold up to date with its source. False when we don't hold it.
 

@@ -306,7 +306,7 @@ def _run(monkeypatch, details, corpus=None, url="https://acme.org/scholars", pag
 def test_details_build_the_grant_without_the_page(monkeypatch):
     def no_fetch(*a):
         raise AssertionError("a complete email needs no fetch")
-    monkeypatch.setattr(mod, "_page_program", no_fetch)
+    monkeypatch.setattr(mod, "page_program", no_fetch)
     item = _run(monkeypatch, _details())["items"][0]
     assert item["due_date"]["S"] == "2027-03-01" and item["status"]["S"] == "open"
     assert item["award_ceiling"]["N"] == "100000" and "Award: $100,000 per year" in item["synopsis"]["S"]
