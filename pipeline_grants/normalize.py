@@ -41,7 +41,9 @@ def _eligibility_text(syn: dict) -> str:
     desc = syn.get("applicantEligibilityDesc")
     if desc:
         parts.append(_strip_html(desc))
-    types = [t.get("description", "") for t in (syn.get("applicantTypes") or []) if t.get("description")]
+    # Sorted: Grants.gov returns these in a new order each time, which made unchanged grants
+    # look changed and be read by AI again.
+    types = sorted(t["description"] for t in (syn.get("applicantTypes") or []) if t.get("description"))
     if types:
         parts.append("; ".join(types))
     return " | ".join(parts)
