@@ -191,3 +191,10 @@ def test_normalize_posted_notice_with_old_forecast_is_posted():
     detail = _load()
     detail["data"]["forecast"] = {"forecastDesc": "old forecast"}
     assert normalize_grantsgov(detail).status == "posted"
+
+
+def test_applicant_types_come_out_in_one_order():
+    from pipeline_grants.normalize import _eligibility_text
+    types = [{"description": "State governments"}, {"description": "Others"}, {"description": ""}]
+    assert _eligibility_text({"applicantTypes": types}) == "Others; State governments"
+    assert _eligibility_text({"applicantTypes": types[::-1]}) == "Others; State governments"
