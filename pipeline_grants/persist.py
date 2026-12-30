@@ -70,14 +70,15 @@ def source_attrs(opp) -> dict:
             attrs[field_name] = _n(value)
     if opp.mechanism:
         attrs["mechanism"] = {"S": opp.mechanism}
+    attrs.update(opp.due_date_kind)
     return attrs
 
 
-def held_synopsis(client, opportunity_id: str, table_name: str = TABLE_NAME) -> str:
-    """The description we already hold for this opportunity, or ""."""
-    row = client.get_item(TableName=table_name, ProjectionExpression="synopsis",
+def held_text(client, opportunity_id: str, attr: str, table_name: str = TABLE_NAME) -> str:
+    """One text attribute we already hold for this opportunity, or ""."""
+    row = client.get_item(TableName=table_name, ProjectionExpression=attr,
                           Key={"PK": {"S": f"GRANT#{opportunity_id}"}, "SK": {"S": "META"}})
-    return row.get("Item", {}).get("synopsis", {}).get("S", "")
+    return row.get("Item", {}).get(attr, {}).get("S", "")
 
 
 def refresh_held(client, opp, table_name: str = TABLE_NAME) -> bool:

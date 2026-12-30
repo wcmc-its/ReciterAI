@@ -13,8 +13,9 @@ from pipeline_grants.denoise import judge_opportunity, regex_gate
 from pipeline_grants.exclusions import load_excluded_ids
 from pipeline_grants.ingest_submissions import apply_wcm_update, page_program
 from pipeline_grants.match_compile import compile_match as _compile_match, load_vocab_or_disable
+from pipeline_grants.nih_dates import next_due_date
 from pipeline_grants.normalize import normalize_grantsgov
-from pipeline_grants.persist import (build_grant_item, held_synopsis, publish_opportunities_artifact, put_grants,
+from pipeline_grants.persist import (build_grant_item, held_text, publish_opportunities_artifact, put_grants,
                                      refresh_held)
 from pipeline_grants.safe_fetch import fetch_page
 from utils.bedrock_client import BedrockClient
@@ -47,7 +48,7 @@ def fuller_synopsis(client, opp, bedrock) -> str:
     rewrite and one failed read can't undo a good one. Otherwise the full notice it links to.
     ponytail: a held description is never read again; clear ``synopsis`` on the row to redo it.
     """
-    held = held_synopsis(client, opp.opportunity_id)
+    held = held_text(client, opp.opportunity_id, "synopsis")
     if len(held) >= _THIN_SYNOPSIS_CHARS:
         return held
     if not opp.notice_url:
@@ -64,6 +65,23 @@ def fuller_synopsis(client, opp, bedrock) -> str:
         return ""
     log.info("notice-read %s: description from %s", opp.opportunity_id, opp.notice_url)
     return text
+
+
+def set_nih_deadline(client, opp, detail: dict) -> bool:
+    """Swap an NIH listing's closing day for its next real deadline. False when it can't be read.
+
+    Then the date we hold stays, unless it is the closing day itself: no date beats a wrong one.
+    """
+    closes = opp.due_date
+    due = next_due_date(detail, opp.notice_url, closes, now_iso()[:10])
+    if due is None:
+        held = held_text(client, opp.opportunity_id, "due_date")
+        opp.due_date = held if held != closes else ""
+        return False
+    opp.due_date = due
+    if due:
+        opp.due_date_kind = {"due_date_kind": {"M": {"date": {"S": due}, "kind": {"S": "application"}}}}
+    return True
 
 
 def close_ended(client, listed_ids: set) -> int:
@@ -133,17 +151,20 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
     corpus_index = load_corpus_key_index(dynamo)
     excluded = load_excluded_ids()
     pending, artifact = [], []
-    kept = failed = persisted = no_synopsis = refreshed = thin = still_thin = 0
+    kept = failed = persisted = no_synopsis = refreshed = thin = still_thin = nih_unread = 0
     for hit in hits:
         # Isolate each opportunity: one transient Bedrock/network failure skips that
         # item, it does not abort the whole run (a 1000-row run hits the occasional
         # non-JSON Bedrock reply, which otherwise raised and lost every prior item).
         try:
-            opp = normalize_grantsgov({"data": grants_gov.fetch_opportunity(hit["id"])})
+            detail = grants_gov.fetch_opportunity(hit["id"])
+            opp = normalize_grantsgov({"data": detail})
             if opp.opportunity_id in excluded:
                 log.info("excluded %s (held out of matching)", opp.opportunity_id)
                 continue
-            # Before refresh_held, which writes the description.
+            # Both before refresh_held, which writes the deadline and the description.
+            if opp.status == "posted" and (detail.get("owningAgencyCode") or "").startswith("HHS-NIH"):
+                nih_unread += not set_nih_deadline(dynamo, opp, detail)
             if len(opp.synopsis) < _THIN_SYNOPSIS_CHARS:
                 thin += 1
                 opp.synopsis = fuller_synopsis(dynamo, opp, bedrock) or opp.synopsis
@@ -219,7 +240,7 @@ def run(rows: int, keyword: str, *, flush_every: int = 25, compile_match: bool =
     persisted += put_grants(dynamo, pending)
     manifest = publish_opportunities_artifact(artifact, run_started_at=run_started_at)
     summary = {"fetched": len(hits), "kept": kept, "failed": failed, "persisted": persisted,
-               "no_synopsis": no_synopsis, "thin": thin, "still_thin": still_thin,
+               "no_synopsis": no_synopsis, "thin": thin, "still_thin": still_thin, "nih_unread": nih_unread,
                "closed": closed, "refreshed": refreshed, "artifact_version": manifest.get("version")}
     log.info("ingest summary: %s", summary)
     return summary
