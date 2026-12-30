@@ -164,6 +164,11 @@ def _page_text(content_type: str, body: str, url: str) -> str:
     return text
 
 
+def fetch_html(url: str) -> str:
+    """The raw HTML of one page, for a reader that needs its tables."""
+    return _get(url, accepted=("text/html",))[2]
+
+
 def fetch_page_text(url: str) -> str:
     """The text half of ``fetch_submitted_page``."""
     return fetch_submitted_page(url)[1]
