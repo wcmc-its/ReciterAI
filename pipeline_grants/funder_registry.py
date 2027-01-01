@@ -1011,6 +1011,9 @@ def main(argv=None) -> int:
     summary = run(load_registry(args.registry), apply=args.apply)
     summary.pop("results")
     log.info("funder registry summary: %s", summary)
+    if args.apply:  # what each grant is about and what is due first: new grants, moved dates, unknowns after a month
+        from pipeline_grants import first_step  # it imports this module
+        log.info("first step summary: %s", first_step.run(apply=True))
     return 0
 
 
