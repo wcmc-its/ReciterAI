@@ -43,6 +43,33 @@ def test_a_step_the_page_does_not_bear_out_is_unknown(change):
     assert got == {"date": "2027-01-19", "kind": "unknown", "name": "", "time": "", "required": "unknown", "read_at": TODAY}
 
 
+def test_a_shortened_quote_counts_when_each_part_is_on_the_page():
+    good, bad = "first submit a Solution Summary ... Track 3: January 19, 2027", "first submit a Solution Summary ... by mail only"
+    assert step(F.checked({**READ, "step_quote": good}, row(), TEXT, TODAY))["kind"] == "pre-proposal"
+    assert step(F.checked({**READ, "step_quote": bad}, row(), TEXT, TODAY))["kind"] == "unknown"
+
+
+@pytest.mark.parametrize("seen,says", [("2026-10-21", "FIRST STEP PASSED"), ("2027-02-19", "CHECK DATE")])
+def test_another_date_is_logged_and_never_written(seen, says, caplog):
+    got = F.checked({**READ, "step_date": seen}, row(), TEXT, TODAY)
+    assert says in caplog.text and step(got)["date"] == "2027-01-19" and "due_date" not in got
+
+
+@pytest.mark.parametrize("kind,name,shown", [
+    ("letter of intent", "Mandatory Letter of Intent (LOI) to Propose", "Letter of intent"),
+    ("letter of intent", "Letter of Inquiry", "Letter of inquiry"), ("letter of intent", "LOI", ""),
+    ("pre-proposal", "Required Concept Paper (2 pages)", "Concept Paper"), ("application", "Full Proposals", ""),
+])
+def test_step_names(kind, name, shown):
+    assert F._step_name(kind, name) == shown
+
+
+def test_any_field_is_not_a_subject():
+    text = TEXT + " It funds basic, translational, or applied biomedical sciences."
+    got = F.checked({**READ, "subject": "basic, translational, or applied biomedical sciences"}, row(), text, TODAY)
+    assert got["subject"] == {"S": ""}
+
+
 def test_words_not_on_the_page_are_dropped():
     got = F.checked({**READ, "subject": "sleep apnea", "step_name": "White Paper", "step_time": "5:00 PM ET"}, row(), TEXT, TODAY)
     assert got["subject"] == {"S": ""} and "synopsis" not in got
@@ -83,3 +110,4 @@ def test_run_writes_only_with_apply_and_goes_on_after_a_failure(monkeypatch):
         got = F.run(apply=apply, client=MagicMock(), bedrock=bedrock, fetch=fetch, today=TODAY)
         assert (got["read"], got["failed"], got["unreadable"], got["synopsis_changed"]) == (1, 1, 1, 1)
         assert written == (["a"] if apply else [])
+        assert "2027-01-19" not in str(bedrock.call_json.call_args_list[-2].kwargs["messages"]).replace(TEXT, "")
