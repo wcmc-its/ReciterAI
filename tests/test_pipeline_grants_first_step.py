@@ -43,10 +43,13 @@ def test_a_step_the_page_does_not_bear_out_is_unknown(change):
     assert got == {"date": "2027-01-19", "kind": "unknown", "name": "", "time": "", "required": "unknown", "read_at": TODAY}
 
 
-def test_a_shortened_quote_counts_when_each_part_is_on_the_page():
-    good, bad = "first submit a Solution Summary ... Track 3: January 19, 2027", "first submit a Solution Summary ... by mail only"
-    assert step(F.checked({**READ, "step_quote": good}, row(), TEXT, TODAY))["kind"] == "pre-proposal"
-    assert step(F.checked({**READ, "step_quote": bad}, row(), TEXT, TODAY))["kind"] == "unknown"
+@pytest.mark.parametrize("quote,kind", [
+    ("first submit a Solution Summary ... Track 3: January 19, 2027", "pre-proposal"),
+    ("You must first submit a Solution Summary. Track 3: January 19, 2027 (3:00PM ET).", "pre-proposal"),
+    ("You must first submit a Solution Summary. Send it by mail only.", "unknown"),
+])
+def test_every_sentence_of_a_quote_must_be_on_the_page(quote, kind):
+    assert step(F.checked({**READ, "step_quote": quote}, row(), TEXT, TODAY))["kind"] == kind
 
 
 @pytest.mark.parametrize("seen,says", [("2026-10-21", "FIRST STEP PASSED"), ("2027-02-19", "CHECK DATE")])

@@ -27,7 +27,7 @@ import logging
 import re
 from datetime import date, timedelta
 
-from pipeline_grants.funder_registry import PAGE_TEXT_CAP, Fetcher, quote_on_page
+from pipeline_grants.funder_registry import PAGE_TEXT_CAP, Fetcher, quote_on_page, squash
 from pipeline_grants.ingest_submissions import _iso_date, apply_wcm_update
 from utils.bedrock_client import BedrockClient, SONNET_MODEL
 from utils.dynamodb_helpers import TABLE_NAME, get_dynamo_client
@@ -77,8 +77,9 @@ def _words(s, cap: int) -> str:
 
 
 def _on_page(quote: str, text: str) -> bool:
-    """Each part of a quote shortened with "..." must be on the page."""
-    parts = [p for p in re.split(r"\.{3}|…", quote) if len(p.strip()) > 8]
+    """Every sentence of the quote must be on the page. They needn't be side by side: the AI joins the
+    rule ("first submit a Solution Summary") to the date further down, or shortens with "..."."""
+    parts = [p for p in re.split(r"\.{3}|…|(?<=[.!?])\s+", quote) if len(squash(p)) > 8]
     return bool(parts) and all(quote_on_page(p, text) for p in parts)
 
 
